@@ -184,12 +184,6 @@ typedef size_t mi_page_flags_t;
 #define MI_THREAD_ID_DETACHED            (MI_ZU(2) << MI_PAGE_FLAG_BITS)
 
 // Thread free list.
-// Points to a list of blocks that are freed by other threads.
-// The least-bit is set if the page is owned by the current thread. (`mi_page_is_owned`).
-// Ownership is required before we can read any non-atomic fields in the page.
-// This way we can push a block on the thread free list and try to claim ownership atomically in `alloc/free.c:mi_free_block_mt`.
-typedef uintptr_t mi_thread_free_t;
-
 // We store the currently used block count together with the total malloc call count as 16-bit numbers.
 // This is done for better codegen `mi_malloc/mi_free` (where we can increment both at once as `used_alloc += 0x10001` for example).
 // The `last_used`/`last_alloc` fields store the `used`/`alloc` count since the statistics are last updated; on 32-bit platforms this
@@ -226,9 +220,8 @@ static inline mi_used_t mi_xused_used_reset(mi_used_t xused) { xused.used_alloc 
 // Use `_mi_page_free_collect` to collect the thread_free list and update the `used` count.
 //
 // Notes:
-// - Non-atomic fields can only be accessed if having _ownership_ (low bit of `xthread_free` is 1).
-//   Combining the `thread_free` list with an ownership bit allows a concurrent `free` to atomically
-//   free an object and (re)claim ownership if the page was abandoned.
+// - Only the owner accesses non-atomic fields. Publishing a local FIFO head into
+//   an unowned page atomically acquires ownership; arena claimers use the same word.
 // - If a page is not part of a theap it is called "abandoned"  (`theap==NULL`) -- in
 //   that case the `xthread_id` is 0 or 4 (4 is for abandoned pages that
 //   are in the `pages_abandoned` lists of an arena, these are called "mapped" abandoned pages).
@@ -258,8 +251,9 @@ typedef struct mi_decl_align(64) mi_page_s {
 
   // next cache line (so concurrent frees by other threads do not interfere with the owner's fields above)
   mi_decl_align(64)
-  _Atomic(mi_thread_free_t) xthread_free;      // list of deferred free blocks freed by other threads (= `mi_block_t* | (1 if owned)`)
-  _Atomic(uintptr_t)        remote_tail;       // attached-page FIFO tail; low bit enables reservations
+  _Atomic(uintptr_t)        remote_head;       // 0: unowned, 1: owned, otherwise: owned with a published head
+  _Atomic(mi_block_t*)      remote_tail;       // empty: NULL routes to the theap, &remote_head routes locally
+  bool                      remote_local;      // owner-only: where to collect the next representative
   #if MI_REMOTE_META_LINK
   _Atomic(mi_block_t*)      remote_next;       // keep cross-page links outside untrusted/poisoned blocks
   #endif
@@ -375,7 +369,6 @@ typedef struct mi_free_batch_entry_s {
   mi_page_t*  page;
   mi_block_t* head;
   mi_block_t* tail;
-  size_t      count;
 } mi_free_batch_entry_t;
 
 typedef struct mi_free_batch_s {

@@ -505,9 +505,8 @@ void _mi_fork_child_zone(void) {
     mi_atomic_store_ptr_relaxed(mi_block_t, &theap->remote_last, NULL);
     for (size_t bin = 0; bin <= MI_BIN_FULL; bin++) {
       for (mi_page_t* page = theap->pages[bin].first; page != NULL; page = page->next) {
-        const mi_thread_free_t tf = mi_atomic_load_relaxed(&page->xthread_free);
-        mi_atomic_store_relaxed(&page->xthread_free, mi_tf_create(NULL, mi_tf_is_owned(tf)));
-        mi_atomic_and_relaxed(&page->remote_tail, (uintptr_t)1);
+        mi_atomic_store_relaxed(&page->remote_head, 1);
+        mi_atomic_store_ptr_relaxed(mi_block_t, &page->remote_tail, (page->remote_local ? mi_remote_local_end(page) : NULL));
       }
     }
   }

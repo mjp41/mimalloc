@@ -124,62 +124,28 @@ static inline void mi_free_block_local(mi_page_t* page, mi_block_t* block, bool 
 }
 
 // Forward declaration for multi-threaded collect
-static mi_decl_func_align void mi_decl_noinline mi_free_try_collect_mt(mi_page_t* page, mi_block_t* mt_free, bool allow_reclaim) mi_attr_noexcept;
+static mi_decl_func_align void mi_decl_noinline mi_free_try_collect_mt(mi_page_t* page, bool allow_reclaim) mi_attr_noexcept;
 
-#if MI_BATCH_SPLICE
-// Splice the `count-1` blocks after `head` (up to `tail`) into the local free list of an owned page
-// (experimental: used when a published batch takes ownership of an abandoned page).
-static void mi_decl_noinline mi_free_block_mt_splice(mi_page_t* page, mi_block_t* head, mi_block_t* tail, size_t count) {
-  mi_assert_internal(mi_page_is_owned(page));
-  mi_assert_internal(count > 1 && count <= mi_page_used(page));
-  mi_block_t* const first = mi_block_next(page, head);
-  mi_block_set_next(page, head, mi_block_next(page, tail));  // keep `head` in the thread free list
-  mi_block_set_next(page, tail, page->local_free);
-  page->local_free = first;
-  page->xused.used_alloc -= (count - 1);
-}
-#endif
-
-// Publish a list of `count` blocks from `head` to `tail` to the thread free list of a page
-static inline void mi_free_block_mt_publish_n(mi_page_t* page, mi_block_t* head, mi_block_t* tail, size_t count, bool allow_reclaim) {
-  MI_UNUSED(count);
-  const mi_page_codec_t codec = mi_page_codec(page);  // load before the loop as the CAS prevents hoisting the loads
-  // Reserve only while attached: an unconditional exchange could reopen
-  // reservations after the owner has started draining this page for abandonment.
-  uintptr_t old = mi_atomic_load_relaxed(&page->remote_tail);
-  if ((old & 1) != 0) {
-    mi_track_mem_undefined(tail, sizeof(*tail));
-    mi_atomic_store_relaxed(&tail->next, mi_block_encode(&codec, tail, NULL));
-    do {
-      if (mi_atomic_cas_weak_acq_rel(&page->remote_tail, &old, (uintptr_t)tail | 1)) {
-        mi_block_t* prev = mi_tf_block(old);
-        if (prev != NULL) { mi_remote_page_link(&codec, prev, head); }
-        else { mi_remote_heap_push(mi_page_theap_peek(page), head); }
-        return;
-      }
-    } while ((old & 1) != 0);
-  }
-  mi_thread_free_t tf_old = mi_atomic_load_relaxed(&page->xthread_free);
-  mi_thread_free_t tf_new;
-  do {
-    mi_block_set_next_ex(&codec, tail, mi_tf_block(tf_old));
-    tf_new = mi_tf_create(head, true);
-  } while (!mi_atomic_cas_weak_acq_rel(&page->xthread_free, &tf_old, tf_new));
-
-  // The page may be gone after publication unless this CAS acquired ownership.
-  mi_assert_internal(mi_tf_is_owned(tf_new));
-  const bool is_newly_owned = !mi_tf_is_owned(tf_old); // && mi_tf_is_owned(tf_new)
-  if (is_newly_owned) {
-    mi_assert_internal(mi_page_is_abandoned(page));
-    #if MI_BATCH_SPLICE
-    if (count > 1 && page->block_size <= MI_SMALL_SIZE_MAX) { mi_free_block_mt_splice(page, head, tail, count); }
-    #endif
-    mi_free_try_collect_mt(page, head, allow_reclaim);
-  }
+static inline void mi_remote_local_publish(mi_page_t* page, mi_block_t* head, bool allow_reclaim) {
+  const uintptr_t owner = mi_atomic_exchange_acq_rel(&page->remote_head, (uintptr_t)head);
+  mi_assert_internal(owner <= 1);
+  if (owner == 0) { mi_free_try_collect_mt(page, allow_reclaim); }
 }
 
 static inline void mi_free_block_mt_publish(mi_page_t* page, mi_block_t* head, mi_block_t* tail, bool allow_reclaim) {
-  mi_free_block_mt_publish_n(page, head, tail, 1, allow_reclaim);
+  const mi_page_codec_t codec = mi_page_codec(page);
+  mi_track_mem_undefined(tail, sizeof(*tail));
+  mi_atomic_store_relaxed(&tail->next, mi_block_encode(&codec, tail, NULL));
+  mi_block_t* prev = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, tail);
+  if (prev == NULL) {
+    mi_remote_heap_push(mi_page_theap_peek(page), head);
+  }
+  else if (prev == mi_remote_local_end(page)) {
+    mi_remote_local_publish(page, head, allow_reclaim);
+  }
+  else {
+    mi_remote_page_link(&codec, prev, head);
+  }
 }
 
 // We can also batch remote free's
@@ -731,29 +697,15 @@ static bool mi_abandoned_page_try_reabandon_to_mapped(mi_page_t* page)
 
 // Release ownership of a page. This may free or reabandoned the page if other blocks are concurrently
 // freed in the meantime. Returns `true` if the page was freed.
-// By passing the captured `expected_thread_free`, we can often avoid calling `mi_page_free_collect`.
-static void mi_abandoned_page_unown_from_free(mi_page_t* page, mi_block_t* page_thread_free) {
+static void mi_abandoned_page_unown_from_free(mi_page_t* page) {
   mi_assert_internal(mi_page_is_owned(page));
   mi_assert_internal(mi_page_is_abandoned(page));
   mi_assert_internal(!mi_page_all_free(page));
-  // try to cas atomically the original free list (`mt_free`) back with the ownership cleared.
-  mi_thread_free_t tf_expect = mi_tf_create(page_thread_free,true);
-  mi_thread_free_t tf_new    = mi_tf_set_owned(tf_expect,false);
-  while mi_unlikely(!mi_atomic_cas_strong_release(&page->xthread_free, &tf_expect, tf_new)) {
-    mi_assert_internal(mi_tf_is_owned(tf_expect));
-    // while the xthread_free list is not empty..
-    while (mi_tf_block(tf_expect) != NULL) {
-      // if there were concurrent updates to the thread-free list, we retry to free or reabandon to mapped (if it became !mosty_used).
-      _mi_page_free_collect(page,false);  // update used count
-      if (mi_abandoned_page_collect_empty(page)) return;
-      if (mi_abandoned_page_try_reabandon_to_mapped(page)) return;
-      // otherwise continue un-owning
-      tf_expect = mi_atomic_load_acquire(&page->xthread_free);
-    }
-    // and try again to release ownership
+  while mi_unlikely(!mi_page_try_unown(page)) {
     mi_subproc_stat_counter_increase(mi_page_subproc(page), pages_unown_cas_retry, 1);
-    mi_assert_internal(mi_tf_block(tf_expect)==NULL);
-    tf_new = mi_tf_create(NULL, false);
+    _mi_page_free_collect(page,false);
+    if (mi_abandoned_page_collect_empty(page)) return;
+    if (mi_abandoned_page_try_reabandon_to_mapped(page)) return;
   }
 }
 
@@ -820,26 +772,14 @@ static mi_decl_noinline bool mi_abandoned_page_try_reclaim(mi_page_t* page, long
 
 
 // We freed a block in an abandoned page (that was not owned). Try to collect
-static void mi_decl_noinline mi_free_try_collect_mt(mi_page_t* page, mi_block_t* mt_free, bool allow_reclaim) mi_attr_noexcept
+static void mi_decl_noinline mi_free_try_collect_mt(mi_page_t* page, bool allow_reclaim) mi_attr_noexcept
 {
   mi_assert_internal(mi_page_is_owned(page));
   mi_assert_internal(mi_page_is_abandoned(page));
-  mi_assert_internal(mt_free != NULL);
   // mi_assert_internal(!allow_reclaim || _mi_subproc() == mi_page_subproc(page));  // never reclaim across subprocesses
 
   // we own the page now, and it is safe to collect the thread atomic free list
-  if (page->block_size <= MI_SMALL_SIZE_MAX) {
-    // use the `_partly` version to avoid atomic operations since we already have the `mt_free` pointing into the thread free list
-    // (after this the `used` count might be too high (as some blocks may have been concurrently added to the thread free list and are yet uncounted).
-    //  however, if the page became completely free, the used count is guaranteed to be 0.)
-    mi_assert_internal(page->reserved>=16); // below this even one freed block goes from full to no longer mostly used.
-    mt_free = _mi_page_free_collect_partly(page, mt_free);
-  }
-  else {
-    // for larger blocks we use the regular collect
-    _mi_page_free_collect(page,false /* no force */);
-    mt_free = NULL; // expected page->xthread_free value after collection
-  }
+  _mi_page_free_collect(page,false);
   const long reclaim_on_free = mi_heap_reclaim_on_free(mi_page_heap(page));
   #if MI_DEBUG > 1
   if (mi_page_is_singleton(page)) { mi_assert_internal(mi_page_all_free(page)); }
@@ -854,7 +794,7 @@ static void mi_decl_noinline mi_free_try_collect_mt(mi_page_t* page, mi_block_t*
   if (mi_abandoned_page_try_reabandon_to_mapped(page)) return;
 
   // otherwise unown the page again
-  mi_abandoned_page_unown_from_free(page, mt_free);
+  mi_abandoned_page_unown_from_free(page);
 }
 
 
@@ -869,12 +809,10 @@ static void mi_free_batch_publish(mi_theap_t* theap, mi_free_batch_entry_t* batc
   mi_assert_internal(mi_page_heap(page) == mi_theap_heap(theap));
   mi_block_t* const head = batch->head;
   mi_block_t* const tail = batch->tail;
-  const size_t count = batch->count;
-  batch->count = 0;
   batch->page = NULL;
   batch->head = batch->tail = NULL;
   // const bool allow_reclaim = (theap->tld != NULL && theap->tld->thread_id == _mi_prim_thread_id());
-  mi_free_block_mt_publish_n(page, head, tail, count, true);
+  mi_free_block_mt_publish(page, head, tail, true);
 }
 
 void _mi_theap_free_batch_collect(mi_theap_t* theap) {
@@ -913,7 +851,6 @@ static inline void mi_free_batch_push(mi_theap_t* theap, mi_free_batch_entry_t* 
   if (batch->tail != NULL) { mi_block_set_next(page, batch->tail, block); }
   else { batch->head = block; }
   batch->tail = block;  // the terminal link is initialized at publication
-  batch->count++;
   theap->free_batch.batched_total += block_size;
   if mi_unlikely(theap->free_batch.batched_total >= MI_FREE_BATCH_BYTES) {
     _mi_theap_free_batch_collect(theap);
@@ -1084,12 +1021,11 @@ static bool mi_list_contains(const mi_page_t* page, const mi_block_t* list, cons
 }
 
 static mi_decl_noinline bool mi_check_double_freex(mi_page_t* page, const mi_block_t* block) {
-  if (mi_tf_block(mi_atomic_load_acquire(&page->remote_tail)) != NULL) { _mi_page_free_collect(page, true); }
+  if (mi_page_remote_pending(page)) { _mi_page_free_collect(page, true); }
   // The block contains a valid free list link.
   // Walk the free lists to verify positively if it is already freed
   if (mi_list_contains(page, page->free, block, "free") ||
-      mi_list_contains(page, page->local_free, block, "local free") ||
-      mi_list_contains(page, mi_page_thread_free(page), block, "thread free"))
+      mi_list_contains(page, page->local_free, block, "local free"))
   {
     _mi_error_message(EAGAIN, "double free detected of block %p with size %zu\n", block, mi_page_block_size(page));
     return false;

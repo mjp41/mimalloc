@@ -29,7 +29,6 @@ void          _mi_page_check_free_lists(const mi_page_t* page);   // check an em
 bool          _mi_page_free_collect(mi_page_t* page, bool force);  // returns `true` if cross-thread free'd blocks were collected
 void          _mi_theap_remote_collect(mi_theap_t* theap);
 void          _mi_page_remote_disable(mi_page_t* page);
-mi_block_t*   _mi_page_free_collect_partly(mi_page_t* page, mi_block_t* head);
 mi_decl_nodiscard bool _mi_page_init(mi_theap_t* theap, mi_page_t* page);
 void          _mi_page_update_stats(mi_page_t* page);
 
@@ -258,7 +257,7 @@ static inline size_t mi_page_last_alloc(const mi_page_t* page) {
 
 
 // are all blocks in a page freed?
-// note: needs up-to-date used count, (as the `xthread_free` list may not be empty). see `_mi_page_collect_free`.
+// Needs an up-to-date used count; see `_mi_page_free_collect`.
 static inline bool mi_page_all_free(const mi_page_t* page) {
   mi_assert_internal(page != NULL);
   return (mi_page_used(page)==0);
@@ -568,44 +567,35 @@ static inline mi_subproc_t* mi_page_subproc(const mi_page_t* page) {
 // Thread free list and ownership
 //-----------------------------------------------------------
 
-// Thread free flag helpers
-static inline mi_block_t* mi_tf_block(mi_thread_free_t tf) {
-  return (mi_block_t*)(tf & ~1);
+static inline mi_block_t* mi_remote_local_end(const mi_page_t* page) {
+  return (mi_block_t*)&page->remote_head;  // identity only; never accessed as a block
 }
 
-static inline bool mi_tf_is_owned(mi_thread_free_t tf) {
-  return ((tf & 1) == 1);
-}
-
-static inline mi_thread_free_t mi_tf_create(mi_block_t* block, bool owned) {
-  const uintptr_t base = (uintptr_t)block | (owned ? 1 : 0);
-  return (mi_thread_free_t)base;
-}
-
-static inline mi_thread_free_t mi_tf_set_owned(mi_thread_free_t tf, bool owned) {
-  return mi_tf_create(mi_tf_block(tf), owned);
-}
-
-// Thread free access
-static inline mi_block_t* mi_page_thread_free(const mi_page_t* page) {
-  return mi_tf_block(mi_atomic_load_relaxed(&((mi_page_t*)page)->xthread_free));
+static inline bool mi_page_remote_pending(const mi_page_t* page) {
+  mi_block_t* tail = mi_atomic_load_ptr_relaxed(mi_block_t, &page->remote_tail);
+  return tail != NULL && tail != mi_remote_local_end(page);
 }
 
 // are there any available blocks?
 static inline bool mi_page_has_any_available(const mi_page_t* page) {
   mi_assert_internal(page != NULL && page->reserved > 0);
-  return (mi_page_used(page) < page->reserved || (mi_page_thread_free(page) != NULL));
+  return (mi_page_used(page) < page->reserved || mi_page_remote_pending(page));
 }
 
 // Owned?
 static inline bool mi_page_is_owned(const mi_page_t* page) {
-  return mi_tf_is_owned(mi_atomic_load_relaxed(&((mi_page_t*)page)->xthread_free));
+  return mi_atomic_load_relaxed(&page->remote_head) != 0;
 }
 
 // get ownership; returns true if the page was not owned before.
 static inline bool mi_page_claim_ownership(mi_page_t* page) {
-  const uintptr_t old = mi_atomic_or_acq_rel(&page->xthread_free, (uintptr_t)1);
-  return ((old&1)==0);
+  uintptr_t expected = 0;
+  return mi_atomic_cas_strong_acq_rel(&page->remote_head, &expected, 1);
+}
+
+static inline bool mi_page_try_unown(mi_page_t* page) {
+  uintptr_t expected = 1;
+  return mi_atomic_cas_strong_acq_rel(&page->remote_head, &expected, 0);
 }
 
 /* -----------------------------------------------------------

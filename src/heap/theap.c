@@ -739,7 +739,6 @@ typedef struct mi_visit_free_map_s {
   size_t        used;           // the page state at the last update
   mi_block_t*   free;
   mi_block_t*   local_free;
-  mi_block_t*   thread_free;
   size_t        map[MI_MAX_BLOCKS / MI_SIZE_BITS];
 } mi_visit_free_map_t;
 
@@ -771,7 +770,6 @@ static void mi_visit_free_map_save(mi_visit_free_map_t* vf) {
   vf->used        = mi_page_used(vf->page);
   vf->free        = vf->page->free;
   vf->local_free  = vf->page->local_free;
-  vf->thread_free = mi_page_thread_free(vf->page);
 }
 
 static void mi_visit_free_map_build(mi_visit_free_map_t* vf) {
@@ -788,7 +786,6 @@ static void mi_visit_free_map_build(mi_visit_free_map_t* vf) {
   if (free_count != SIZE_MAX) {
     const size_t local_count = mi_visit_mark_free(vf, vf->local_free, NULL, true);
     if (local_count != SIZE_MAX) {
-      mi_visit_mark_free(vf, vf->thread_free, NULL, true);
       mi_assert_internal(vf->capacity != vf->page->capacity || vf->capacity == free_count + local_count + vf->used);
     }
   }
@@ -798,15 +795,14 @@ static void mi_visit_free_map_build(mi_visit_free_map_t* vf) {
 static bool mi_visit_free_map_update(mi_visit_free_map_t* vf) {
   mi_page_t* const page = vf->page;
   if (!mi_page_ref_is_live(vf->ref) || mi_page_heap(page) != vf->heap || mi_page_block_size(page) != vf->bsize) return false;
-  if (mi_tf_block(mi_atomic_load_acquire(&page->remote_tail)) != NULL) { _mi_page_free_collect(page, true); }
-  if (page->free == vf->free && page->local_free == vf->local_free && mi_page_thread_free(page) == vf->thread_free &&
+  if (mi_page_remote_pending(page) && mi_page_is_owned(page)) { _mi_page_free_collect(page, true); }
+  if (page->free == vf->free && page->local_free == vf->local_free &&
       mi_page_used(page) == vf->used) {
     return true;
   }
   // usually the visitor only freed blocks which are pushed on the local or thread free list; otherwise we rebuild
   const size_t local_count = (page->free != vf->free ? SIZE_MAX : mi_visit_mark_free(vf, page->local_free, vf->local_free, false));
-  if (local_count == SIZE_MAX || vf->used != mi_page_used(page) + local_count ||
-      mi_visit_mark_free(vf, mi_page_thread_free(page), vf->thread_free, false) == SIZE_MAX) {
+  if (local_count == SIZE_MAX || vf->used != mi_page_used(page) + local_count) {
     mi_visit_free_map_build(vf);
   }
   else {

@@ -109,13 +109,6 @@ static bool mi_page_is_valid_init(mi_page_t* page) {
   }
   #endif
 
-  #if !MI_TRACK_ENABLED && !MI_TSAN
-  mi_block_t* tfree = mi_page_thread_free(page);
-  mi_assert_internal(mi_page_list_is_valid(page, tfree));
-  //size_t tfree_count = mi_page_list_count(page, tfree);
-  //mi_assert_internal(tfree_count <= page->thread_freed + 1);
-  #endif
-
   size_t free_count = mi_page_list_count(page, page->free) + mi_page_list_count(page, page->local_free);
   mi_assert_internal(mi_page_used(page) + free_count == page->capacity);
 
@@ -333,53 +326,6 @@ void _mi_page_update_sample_countdown(mi_page_t* page)
   Page collect the `local_free` and `thread_free` lists
 ----------------------------------------------------------- */
 
-static void mi_page_thread_collect_to_local(mi_page_t* page, mi_block_t* head)
-{
-  if (head == NULL) return;
-
-  // find the last block in the list -- also to get a proper use count (without data races)
-  // and check each link to detect use-after-free writes (with the bounds hoisted out of the loop)
-  const size_t max_count = page->capacity; // cannot collect more than capacity
-  #if !MI_ENCODE_FREELIST
-  const size_t capacity_size = mi_page_capacity_size(page);
-  #endif
-  size_t count = 0;
-  mi_block_t* last = NULL;
-  mi_block_t* next = head;
-  do {
-    #if !MI_ENCODE_FREELIST  // (otherwise links are already checked in `mi_block_next`)
-    if mi_unlikely(!mi_block_next_is_valid(page, next, capacity_size)) {
-      _mi_error_block_next_is_invalid(page, last, next);
-      return; // the thread-free items cannot be freed
-    }
-    #endif
-    count++;
-    last = next;
-    next = mi_block_next(page, last);
-  } while (next != NULL && count <= max_count);
-
-  // if `count > max_count` there was a memory corruption (possibly infinite list due to double multi-threaded free)
-  if mi_unlikely(count > max_count) {
-    _mi_error_message(EFAULT, "corrupted thread-free list in page %p with block size %zu (possibly due to a cross-thread double free)\n", page, mi_page_block_size(page));
-    return; // the thread-free items cannot be freed
-  }
-  // if `count > page->used` there was another kind memory corruption (either in the page meta-data or in the linked list)
-  else if mi_unlikely(count > mi_page_used(page)) {
-    _mi_error_message(EFAULT, "corrupted meta-data in thread-free list in page %p with block size %zu\n", page, mi_page_block_size(page));
-    return; // the thread-free items cannot be freed
-  }
-
-  // and append the current local free list
-  mi_block_set_next(page, last, page->local_free);
-  page->local_free = head;
-
-  // update counts now
-  mi_assert_internal(count <= UINT16_MAX);
-  mi_assert_internal(mi_page_used(page) >= count);
-  page->xused.used_alloc -= count; // page->used = page->used - (uint16_t)count;
-  if (mi_page_all_free(page)) { _mi_page_qsbr_clear(page); }
-}
-
 static mi_block_t* mi_remote_heap_pop(mi_theap_t* theap) {
   mi_block_t* first = mi_atomic_load_ptr_acquire(mi_block_t, &theap->remote_first);
   if (first == NULL) return NULL;
@@ -395,9 +341,7 @@ static mi_block_t* mi_remote_heap_pop(mi_theap_t* theap) {
   return first;
 }
 
-static void mi_remote_page_collect(mi_theap_t* theap, mi_page_t* page, mi_block_t* head, bool wait) {
-  const uintptr_t closed = mi_atomic_and_acq_rel(&page->remote_tail, (uintptr_t)1);
-  mi_block_t* const last = mi_tf_block(closed);
+static void mi_remote_page_collect(mi_theap_t* theap, mi_page_t* page, mi_block_t* head, mi_block_t* last, bool wait) {
   const size_t used = mi_page_used(page);
   if mi_unlikely(last == NULL || used == 0) {
     _mi_error_message(EFAULT, "unexpected empty remote free queue in page %p\n", page);
@@ -420,9 +364,9 @@ static void mi_remote_page_collect(mi_theap_t* theap, mi_page_t* page, mi_block_
       return;
     }
     if mi_unlikely(next == NULL) {
-      if (wait || !(closed & 1)) { _mi_prim_thread_yield(); continue; }
+      if (wait) { _mi_prim_thread_yield(); continue; }
       // Reattach the incomplete suffix, without overwriting its first link.
-      mi_block_t* before = mi_tf_block(mi_atomic_exchange_acq_rel(&page->remote_tail, closed));
+      mi_block_t* before = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, last);
       if (before == NULL) { mi_remote_heap_push(theap, tail); }
       else {
         const mi_page_codec_t codec = mi_page_codec(page);
@@ -456,7 +400,8 @@ static void mi_remote_drain(mi_theap_t* theap, bool wait, bool revive) {
     }
     const bool at_stop = (first == stop);
     mi_page_t* page = mi_remote_block_page(first);
-    mi_remote_page_collect(theap, page, first, wait);
+    mi_block_t* last = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, NULL);
+    mi_remote_page_collect(theap, page, first, last, wait);
     if (revive) {
       if (mi_page_all_free(page)) { _mi_page_retire(page); }
       else if (mi_page_is_in_full(page) && !mi_page_is_mostly_used(page)) { _mi_page_unfull(page); }
@@ -470,28 +415,39 @@ void _mi_theap_remote_collect(mi_theap_t* theap) {
 }
 
 void _mi_page_remote_disable(mi_page_t* page) {
-  // After clearing the enable bit, new producers use xthread_free. The
-  // outstanding representative pins the old theap until its batch is drained.
-  if (mi_tf_block(mi_atomic_and_acq_rel(&page->remote_tail, ~(uintptr_t)1)) != NULL) {
-    while (mi_tf_block(mi_atomic_load_acquire(&page->remote_tail)) != NULL) {
-      mi_remote_drain(page->theap, true, false);
-      if (mi_tf_block(mi_atomic_load_relaxed(&page->remote_tail)) != NULL) { _mi_prim_thread_yield(); }
-    }
+  if (page->remote_local) return;
+  mi_assert_internal(mi_atomic_load_relaxed(&page->remote_head) == 1);
+  page->remote_local = true;
+  mi_block_t* last = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, mi_remote_local_end(page));
+  if (last == NULL) return;
+  // Only reservations before the switch owe the old theap a notification.
+  // Do not close this page's tail again: it already belongs to the local FIFO.
+  for (;;) {
+    mi_block_t* first = mi_remote_heap_pop(page->theap);
+    if (first == NULL) { _mi_prim_thread_yield(); continue; }
+    mi_page_t* p = mi_remote_block_page(first);
+    mi_block_t* end = (p == page ? last : mi_atomic_exchange_ptr_acq_rel(mi_block_t, &p->remote_tail, NULL));
+    mi_remote_page_collect(page->theap, p, first, end, true);
+    if (p == page) return;
   }
 }
 
-// Collect the thread free list while preserving ownership.
-// Returns `true` if a non-empty thread free list was collected.
-static bool mi_page_thread_free_collect(mi_page_t* page)
-{
-  if mi_likely(mi_page_thread_free(page) == NULL) return false;
-  const mi_thread_free_t tfree = mi_atomic_and_acquire(&page->xthread_free, mi_tf_create(NULL, true));
-  mi_block_t* const head = mi_tf_block(tfree);
-  if (head == NULL) return false;
+static mi_block_t* mi_remote_local_take_head(mi_page_t* page) {
+  uintptr_t head;
+  while ((head = mi_atomic_load_acquire(&page->remote_head)) == 1) { _mi_prim_thread_yield(); }
+  mi_assert_internal(head != 0);
+  mi_atomic_store_relaxed(&page->remote_head, 1);
+  return (mi_block_t*)head;
+}
 
-  // and move it to the local list
-  mi_page_thread_collect_to_local(page, head);
-  return true;
+static void mi_page_remote_enable(mi_page_t* page, mi_theap_t* theap) {
+  if (theap->is_detached) return;
+  mi_assert_internal(page->remote_local);
+  page->remote_local = false;
+  mi_block_t* last = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, NULL);
+  if (last != mi_remote_local_end(page)) {
+    mi_remote_page_collect(NULL, page, mi_remote_local_take_head(page), last, true);
+  }
 }
 
 
@@ -555,10 +511,18 @@ bool _mi_page_free_collect(mi_page_t* page, bool force) {
 
   // collect the thread free list
   const uint16_t used = mi_page_used(page);
-  if (mi_tf_block(mi_atomic_load_relaxed(&page->remote_tail)) != NULL) {
-    mi_remote_drain(page->theap, force, false);
+  if (mi_page_remote_pending(page)) {
+    if (!page->remote_local) { mi_remote_drain(page->theap, force, false); }
+    else if (force || mi_atomic_load_acquire(&page->remote_head) != 1) {
+      // Take the old head before installing a sentinel for the next producer.
+      // If it isn't published yet, a non-forced collect can still unown:
+      // the delayed publisher will either claim the page or notify its new owner.
+      mi_block_t* first = mi_remote_local_take_head(page);
+      mi_block_t* last = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, mi_remote_local_end(page));
+      mi_remote_page_collect(NULL, page, first, last, true);
+    }
   }
-  const bool collected_xfree = mi_page_thread_free_collect(page) || used != mi_page_used(page);
+  const bool collected_xfree = used != mi_page_used(page);
 
   // and the local free list
   if (page->local_free != NULL) {
@@ -610,38 +574,6 @@ bool _mi_page_free_collect(mi_page_t* page, bool force) {
   return collected_xfree;
 }
 
-// Collect elements in the thread-free list starting at `head`. This is an optimized
-// version of `_mi_page_free_collect` to be used from `alloc/free.c:_mi_free_collect_mt` that avoids atomic access to `xthread_free`.
-// returns a possibly updated expected value for the thread_free pointer.
-//
-// `head` must be in the `xthread_free` list. It will not collect `head` itself
-// so the `used` count is not fully updated in general. However, if the `head` is
-// the last remaining element, it will be collected and the used count will become `0` (so `mi_page_all_free` becomes true).
-mi_block_t* _mi_page_free_collect_partly(mi_page_t* page, mi_block_t* head) {
-  mi_assert_internal(mi_page_is_owned(page));
-  if (head == NULL) return NULL;
-  mi_block_t* next = mi_block_next(page,head);  // we cannot collect the head element itself as `page->thread_free` may point to it (and we want to avoid atomic ops)
-  if (next != NULL) {
-    mi_block_set_next(page, head, NULL);
-    mi_page_thread_collect_to_local(page, next);
-    if (page->local_free != NULL && page->free == NULL) {
-      mi_page_local_free_to_free_now(page);  // not delayed as these were freed by other threads
-      _mi_page_update_sample_countdown(page);
-    }
-  }
-  if (mi_page_used(page) == 1) {
-    // all elements are free'd since we skipped the `head` element itself
-    mi_assert_internal(mi_tf_block(mi_atomic_load_relaxed(&page->xthread_free)) == head);
-    mi_assert_internal(mi_block_next(page,head) == NULL);
-    _mi_page_free_collect(page, false);  // collect the final element
-    return NULL;
-  }
-  else {
-    return head;
-  }
-}
-
-
 /* -----------------------------------------------------------
   Page fresh and retire
 ----------------------------------------------------------- */
@@ -661,7 +593,7 @@ bool _mi_theap_page_reclaim(mi_theap_t* theap, mi_page_t* page)
 
   mi_page_queue_t* pq = mi_theap_page_queue_of(theap, page);
   mi_page_queue_push_at_end(theap, pq, page);
-  if (!theap->is_detached) { mi_atomic_store_release(&page->remote_tail, 1); }
+  mi_page_remote_enable(page, theap);
   if (!mi_page_all_free(page)) { _mi_page_qsbr_clear(page); }
   mi_assert_expensive(_mi_page_is_valid(page));
   return (mi_page_all_free(page) && _mi_page_free(page, pq));
@@ -724,7 +656,7 @@ mi_page_t* _mi_page_fresh_alloc(mi_theap_t* theap, mi_page_queue_t* pq, size_t b
   }
   else {
     mi_page_queue_push(theap, pq, page);
-    if (!theap->is_detached) { mi_atomic_store_release(&page->remote_tail, 1); }
+    mi_page_remote_enable(page, theap);
   }
   mi_assert_expensive(_mi_page_is_valid(page));
   return page;
@@ -1222,7 +1154,7 @@ mi_decl_nodiscard bool _mi_page_init(mi_theap_t* theap, mi_page_t* page) {
   mi_assert_internal(mi_page_used(page) == 0);
   mi_assert_internal(page->xused.used_alloc == 0);
   mi_assert_internal(mi_page_is_owned(page));
-  mi_assert_internal(page->xthread_free == 1);
+  mi_assert_internal(page->remote_head == 1);
   mi_assert_internal(page->next == NULL);
   mi_assert_internal(page->prev == NULL);
   mi_assert_internal(page->retire_expire == 0);

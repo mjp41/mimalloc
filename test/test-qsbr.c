@@ -646,7 +646,7 @@ static bool test_free_during_unown(bool from_free, bool singleton) {
   mi_free(worker_blocks[0]);
   mi_free(worker_blocks[1]);
   if (from_free) {
-    mi_abandoned_page_unown_from_free(worker_page, NULL);
+    mi_abandoned_page_unown_from_free(worker_page);
   }
   else {
     require(!_mi_abandoned_page_unown(worker_page, NULL));

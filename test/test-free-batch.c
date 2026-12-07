@@ -468,7 +468,7 @@ static bool test_remote_fifo_gap(void) {
   mi_free_block_mt_publish(page, b, b, false);
   mi_block_set_next(page, c, NULL);
   // Stop a producer after it reserves c, before it links b to c.
-  if (mi_tf_block(mi_atomic_exchange_acq_rel(&page->remote_tail, (uintptr_t)c | 1)) != b) return false;
+  if (mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, c) != b) return false;
   mi_free_block_mt_publish(second, other, other, false);
   mi_remote_drain(theap, false, false);
   if (mi_page_used(page) != used - 1 || page->local_free != a || second->local_free != other ||
@@ -485,9 +485,47 @@ static bool test_remote_fifo_gap(void) {
   return ok;
 }
 
+static bool test_remote_abandon_handoff(void) {
+  mi_heap_t* heap = mi_heap_new();
+  if (heap == NULL) return false;
+  mi_block_t* b[5];  // the last allocation keeps the page live throughout
+  for (size_t i = 0; i < 5; i++) {
+    b[i] = (mi_block_t*)mi_heap_malloc(heap, 64);
+    if (b[i] == NULL || mi_ptr_page(b[i]) != mi_ptr_page(b[0])) return false;
+  }
+  mi_page_t* page = mi_ptr_page(b[0]);
+  const size_t used = mi_page_used(page);
+  mi_free_block_mt_publish(page, b[0], b[0], false);
+  _mi_page_abandon(page, mi_page_queue_of(page), false);
+  if (!mi_page_claim_ownership(page) || mi_page_used(page) != used - 1) return false;
+
+  // Publication wins: neither release nor an allocation-side claim may erase the head.
+  mi_free_block_mt_publish(page, b[1], b[1], false);
+  if (mi_page_try_unown(page) || mi_page_claim_ownership(page) ||
+      mi_atomic_load_acquire(&page->remote_head) != (uintptr_t)b[1]) return false;
+  if (_mi_abandoned_page_unown(page, NULL) || !mi_page_claim_ownership(page)) return false;
+  if (mi_page_used(page) != used - 2) return false;
+
+  // Release wins between reservation and publication. A second producer can
+  // already append; the delayed first producer must claim and collect both.
+  const mi_page_codec_t codec = mi_page_codec(page);
+  mi_track_mem_undefined(b[2], sizeof(*b[2]));
+  mi_atomic_store_relaxed(&b[2]->next, mi_block_encode(&codec, b[2], NULL));
+  if (mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, b[2]) != mi_remote_local_end(page)) return false;
+  mi_free_block_mt_publish(page, b[3], b[3], false);
+  if (_mi_page_free_collect(page, false)) return false;
+  if (!mi_page_try_unown(page)) return false;
+  mi_remote_local_publish(page, b[2], false);
+  if (!mi_page_claim_ownership(page) || mi_page_used(page) != used - 4) return false;
+  if (_mi_abandoned_page_unown(page, NULL)) return false;
+  mi_heap_destroy(heap);
+  return true;
+}
+
 int main(void) {
   mi_option_set(mi_option_guarded_sample_rate, 0);
   CHECK("remote FIFO collects the prefix and retries the unfinished suffix", test_remote_fifo_gap());
+  CHECK("abandon handoff in both publication orders", test_remote_abandon_handoff());
   #if !MI_FREE_BATCH
   printf("free batching is disabled (MI_FREE_BATCH=0): skipping batch tests\n");
   return print_test_summary();

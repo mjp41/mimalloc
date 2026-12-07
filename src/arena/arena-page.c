@@ -261,21 +261,13 @@ bool _mi_abandoned_page_unown(mi_page_t* page, mi_theap_t* current_theapx) {
     _mi_arenas_page_unabandon(page, current_theapx);
     return _mi_arenas_page_free(page, current_theapx);
   }
-  mi_thread_free_t tf_new;
-  mi_thread_free_t tf_old = mi_atomic_load_relaxed(&page->xthread_free);
-  do {
-    mi_assert_internal(mi_tf_is_owned(tf_old));
-    while mi_unlikely(mi_tf_block(tf_old) != NULL) {
-      _mi_page_free_collect(page, false);  // update used
-      if (mi_page_all_free(page)) {
-        _mi_arenas_page_unabandon(page, current_theapx);
-        return _mi_arenas_page_free(page, current_theapx);
-      }
-      tf_old = mi_atomic_load_relaxed(&page->xthread_free);
+  while (!mi_page_try_unown(page)) {
+    _mi_page_free_collect(page, false);
+    if (mi_page_all_free(page)) {
+      _mi_arenas_page_unabandon(page, current_theapx);
+      return _mi_arenas_page_free(page, current_theapx);
     }
-    mi_assert_internal(mi_tf_block(tf_old)==NULL);
-    tf_new = mi_tf_create(NULL, false);
-  } while (!mi_atomic_cas_weak_release(&page->xthread_free, &tf_old, tf_new));
+  }
   return false;
 }
 

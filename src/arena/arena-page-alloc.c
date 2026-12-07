@@ -525,6 +525,8 @@ static bool mi_arenas_page_register(mi_theap_t* theap, mi_page_t* page, mi_arena
 
   // and own it
   mi_page_claim_ownership(page);
+  page->remote_local = true;
+  mi_atomic_store_ptr_relaxed(mi_block_t, &page->remote_tail, mi_remote_local_end(page));
 
   // register in the page map
   if mi_unlikely(!_mi_page_map_register(page)) {
