@@ -23,7 +23,7 @@ terms of the MIT license. A copy of the license can be found in the file
 
 // forward declarations
 mi_decl_nodiscard static bool mi_check_padding_on_free(const mi_page_t* page, const mi_block_t* block, bool is_guarded, size_t* usable_size);
-mi_decl_nodiscard static bool mi_check_double_free(const mi_page_t* page, const mi_block_t* block);
+mi_decl_nodiscard static bool mi_check_double_free(mi_page_t* page, const mi_block_t* block);
 static size_t mi_page_usable_size_of(const mi_page_t* page, const mi_block_t* block, bool was_guarded);
 
 #if (MI_DEBUG>0) && !MI_TRACK_ENABLED && !MI_TSAN
@@ -143,9 +143,24 @@ static void mi_decl_noinline mi_free_block_mt_splice(mi_page_t* page, mi_block_t
 // Publish a list of `count` blocks from `head` to `tail` to the thread free list of a page
 static inline void mi_free_block_mt_publish_n(mi_page_t* page, mi_block_t* head, mi_block_t* tail, size_t count, bool allow_reclaim) {
   MI_UNUSED(count);
+  const mi_page_codec_t codec = mi_page_codec(page);  // load before the loop as the CAS prevents hoisting the loads
+  // Reserve only while attached: an unconditional exchange could reopen
+  // reservations after the owner has started draining this page for abandonment.
+  uintptr_t old = mi_atomic_load_relaxed(&page->remote_tail);
+  if ((old & 1) != 0) {
+    mi_track_mem_undefined(tail, sizeof(*tail));
+    mi_atomic_store_relaxed(&tail->next, mi_block_encode(&codec, tail, NULL));
+    do {
+      if (mi_atomic_cas_weak_acq_rel(&page->remote_tail, &old, (uintptr_t)tail | 1)) {
+        mi_block_t* prev = mi_tf_block(old);
+        if (prev != NULL) { mi_remote_page_link(&codec, prev, head); }
+        else { mi_remote_heap_push(mi_page_theap_peek(page), head); }
+        return;
+      }
+    } while ((old & 1) != 0);
+  }
   mi_thread_free_t tf_old = mi_atomic_load_relaxed(&page->xthread_free);
   mi_thread_free_t tf_new;
-  const mi_page_codec_t codec = mi_page_codec(page);  // load before the loop as the CAS prevents hoisting the loads
   do {
     mi_block_set_next_ex(&codec, tail, mi_tf_block(tf_old));
     tf_new = mi_tf_create(head, true);
@@ -895,8 +910,9 @@ void _mi_tld_free_batch_collect(mi_tld_t* tld, bool disable) {
 
 static inline void mi_free_batch_push(mi_theap_t* theap, mi_free_batch_entry_t* batch, mi_page_t* page, mi_block_t* block, size_t block_size) {
   // Until publication these blocks remain counted as used and keep the page alive.
-  mi_block_set_next(page, block, batch->head);
-  batch->head = block;
+  if (batch->tail != NULL) { mi_block_set_next(page, batch->tail, block); }
+  else { batch->head = block; }
+  batch->tail = block;  // the terminal link is initialized at publication
   batch->count++;
   theap->free_batch.batched_total += block_size;
   if mi_unlikely(theap->free_batch.batched_total >= MI_FREE_BATCH_BYTES) {
@@ -917,7 +933,6 @@ static mi_decl_noinline void mi_free_batch_miss(mi_theap_t* theap, mi_free_batch
     theap->free_batch.enabled = true;
   }
   batch->page = page;
-  batch->tail = block;
   mi_free_batch_push(theap, batch, page, block, block_size);
 }
 
@@ -1068,7 +1083,8 @@ static bool mi_list_contains(const mi_page_t* page, const mi_block_t* list, cons
   return false;
 }
 
-static mi_decl_noinline bool mi_check_double_freex(const mi_page_t* page, const mi_block_t* block) {
+static mi_decl_noinline bool mi_check_double_freex(mi_page_t* page, const mi_block_t* block) {
+  if (mi_tf_block(mi_atomic_load_acquire(&page->remote_tail)) != NULL) { _mi_page_free_collect(page, true); }
   // The block contains a valid free list link.
   // Walk the free lists to verify positively if it is already freed
   if (mi_list_contains(page, page->free, block, "free") ||
@@ -1090,7 +1106,7 @@ static inline bool mi_block_could_be_double_free(const mi_page_t* page, const mi
 }
 
 // check if `block` was free'd before
-static inline bool mi_check_double_free(const mi_page_t* page, const mi_block_t* block) {
+static inline bool mi_check_double_free(mi_page_t* page, const mi_block_t* block) {
   if mi_unlikely(mi_block_could_be_double_free(page,block))  // quick check: contains a valid free list link?
   {
     // Suspicious: the block contains a valid free list link -- maybe a double free?
@@ -1100,7 +1116,7 @@ static inline bool mi_check_double_free(const mi_page_t* page, const mi_block_t*
   else return true;
 }
 #else
-static inline bool mi_check_double_free(const mi_page_t* page, const mi_block_t* block) {
+static inline bool mi_check_double_free(mi_page_t* page, const mi_block_t* block) {
   MI_UNUSED(page);
   MI_UNUSED(block);
   return true;

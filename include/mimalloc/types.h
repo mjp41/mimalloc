@@ -150,6 +150,14 @@ typedef struct mi_block_s {
   _Atomic(mi_encoded_t)  next;
 } mi_block_t;
 
+// Keep cross-page pointers out of protected blocks, and preserve the second
+// word where it can be observed by QSBR readers or assumed zero on reuse.
+#if MI_ENCODE_FREELIST || MI_CHERI || MI_MTE || MI_QSBR || MI_PADDING || MI_TRACK_ASAN || MI_TRACK_VALGRIND || MI_SECURE
+#define MI_REMOTE_META_LINK 1
+#else
+#define MI_REMOTE_META_LINK 0
+#endif
+
 
 // The page flags are put in the bottom 2 (or 3) bits of the thread_id (for a fast test in `mi_free`)
 // If `has_interior_pointers` is true if the page has pointers at an offset in a block (so we have to unalign to the block start before free-ing)
@@ -251,6 +259,10 @@ typedef struct mi_decl_align(64) mi_page_s {
   // next cache line (so concurrent frees by other threads do not interfere with the owner's fields above)
   mi_decl_align(64)
   _Atomic(mi_thread_free_t) xthread_free;      // list of deferred free blocks freed by other threads (= `mi_block_t* | (1 if owned)`)
+  _Atomic(uintptr_t)        remote_tail;       // attached-page FIFO tail; low bit enables reservations
+  #if MI_REMOTE_META_LINK
+  _Atomic(mi_block_t*)      remote_next;       // keep cross-page links outside untrusted/poisoned blocks
+  #endif
   mi_theap_t*               theap;             // the theap owning this page (may not be valid or NULL for abandoned pages)
   mi_heap_t*                heap;              // const: the heap owning this page
 
@@ -436,6 +448,8 @@ struct mi_theap_s {
   mi_page_queue_t       pages[MI_BIN_COUNT];                 // queue of pages for each size class (or "bin")
   mi_memid_t            memid;                               // provenance of the theap struct itself (meta or os)
   mi_free_batch_t       free_batch;
+  _Atomic(mi_block_t*)  remote_first;
+  _Atomic(mi_block_t*)  remote_last;
   mi_stats_t            stats;                               // thread-local statistics
   #if MI_QSBR
   mi_page_t*            qsbr_delayed;

@@ -501,10 +501,13 @@ void _mi_fork_child_zone(void) {
   mi_tld_t* const tld = _mi_thread_tld();
   if (tld==NULL || !mi_lock_try_acquire(&tld->theaps_lock)) return;
   for (mi_theap_t* theap = tld->theaps; theap != NULL; theap = theap->tnext) {
+    mi_atomic_store_ptr_relaxed(mi_block_t, &theap->remote_first, NULL);
+    mi_atomic_store_ptr_relaxed(mi_block_t, &theap->remote_last, NULL);
     for (size_t bin = 0; bin <= MI_BIN_FULL; bin++) {
       for (mi_page_t* page = theap->pages[bin].first; page != NULL; page = page->next) {
         const mi_thread_free_t tf = mi_atomic_load_relaxed(&page->xthread_free);
         mi_atomic_store_relaxed(&page->xthread_free, mi_tf_create(NULL, mi_tf_is_owned(tf)));
+        mi_atomic_and_relaxed(&page->remote_tail, (uintptr_t)1);
       }
     }
   }

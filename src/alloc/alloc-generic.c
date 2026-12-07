@@ -335,6 +335,7 @@ static mi_theap_t* mi_malloc_generic_admin(mi_theap_t* theap)
   theap = mi_theap_init(theap);
   if (theap==NULL) return NULL;
   mi_assert_internal(mi_theap_is_initialized(theap));
+  _mi_theap_remote_collect(theap);
 
   // do administrative tasks every N generic mallocs
   if mi_unlikely(theap->generic_count >= 1000) {
@@ -462,6 +463,7 @@ mi_decl_func_align mi_decl_restrict void* _mi_malloc_generic(mi_theap_t* theap, 
 
   // fast path objects that fit in a small page
   if mi_likely(mi_theap_is_initialized(theap) && mi_theap_has_valid_cookie(theap) && ++theap->generic_count < 1000 && mi_singleton_is_none(singleton_align)) {  // invalid handles are reported in the fallback
+    _mi_theap_remote_collect(theap);
     const size_t req_size = size - MI_PADDING_SIZE;  // correct for padding_size in case of an overflow on `size`
     if (req_size < MI_SMALL_MAX_OBJ_SIZE)
     {

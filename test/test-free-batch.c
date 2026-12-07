@@ -450,15 +450,51 @@ static bool test_concurrent_owner_exit(void) {
   return true;
 }
 
+static bool test_remote_fifo_gap(void) {
+  mi_heap_t* heap = mi_heap_new();
+  if (heap == NULL) return false;
+  mi_block_t* a = (mi_block_t*)mi_heap_malloc(heap, 64);
+  mi_block_t* b = (mi_block_t*)mi_heap_malloc(heap, 64);
+  mi_block_t* c = (mi_block_t*)mi_heap_malloc(heap, 64);
+  mi_block_t* other = (mi_block_t*)mi_heap_malloc(heap, 192);
+  if (!a || !b || !c || !other) return false;
+  mi_page_t* page = mi_ptr_page(a);
+  mi_page_t* second = mi_ptr_page(other);
+  if (mi_ptr_page(b) != page || mi_ptr_page(c) != page || second == page) return false;
+  mi_theap_t* theap = page->theap;
+  const size_t used = mi_page_used(page);
+  const mi_page_codec_t codec = mi_page_codec(page);
+  mi_free_block_mt_publish(page, a, a, false);
+  mi_free_block_mt_publish(page, b, b, false);
+  mi_block_set_next(page, c, NULL);
+  // Stop a producer after it reserves c, before it links b to c.
+  if (mi_tf_block(mi_atomic_exchange_acq_rel(&page->remote_tail, (uintptr_t)c | 1)) != b) return false;
+  mi_free_block_mt_publish(second, other, other, false);
+  mi_remote_drain(theap, false, false);
+  if (mi_page_used(page) != used - 1 || page->local_free != a || second->local_free != other ||
+      mi_atomic_load_ptr_acquire(mi_block_t, &theap->remote_first) != b) return false;
+  // A second pass starts at the same gap and must not consume b.
+  mi_remote_drain(theap, false, false);
+  if (mi_page_used(page) != used - 1) return false;
+  mi_remote_page_link(&codec, b, c);
+  mi_remote_drain(theap, false, false);
+  const bool ok = (mi_page_used(page) == used - 3 && page->local_free == b &&
+                   mi_block_next(page, b) == c && mi_block_next(page, c) == a &&
+                   mi_atomic_load_ptr_acquire(mi_block_t, &theap->remote_last) == NULL);
+  mi_heap_destroy(heap);
+  return ok;
+}
+
 int main(void) {
+  mi_option_set(mi_option_guarded_sample_rate, 0);
+  CHECK("remote FIFO collects the prefix and retries the unfinished suffix", test_remote_fifo_gap());
   #if !MI_FREE_BATCH
-  printf("free batching is disabled (MI_FREE_BATCH=0): skipped\n");
-  return 0;
+  printf("free batching is disabled (MI_FREE_BATCH=0): skipping batch tests\n");
+  return print_test_summary();
   #endif
   #if MI_TEST_CRASH_INFO
   const LPTOP_LEVEL_EXCEPTION_FILTER previous_filter = SetUnhandledExceptionFilter(report_crash);
   #endif
-  mi_option_set(mi_option_guarded_sample_rate, 0);
   CHECK_THREADS("remote free explicit collect", test_remote_free(0));
   #if MI_TEST_CRASH_INFO
   SetUnhandledExceptionFilter(previous_filter);

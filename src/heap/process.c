@@ -45,6 +45,10 @@ static const mi_page_t mi_page_empty = {
   0,                      // retire_expire
   false,                  // is_zero
   MI_ATOMIC_VAR_INIT(0),  // xthread_free
+  MI_ATOMIC_VAR_INIT(0),  // remote_tail
+  #if MI_REMOTE_META_LINK
+  MI_ATOMIC_VAR_INIT(NULL),
+  #endif
   NULL,                   // theap
   NULL,                   // heap
   NULL, NULL,             // next, prev
@@ -176,6 +180,7 @@ mi_decl_hidden mi_decl_cache_align const mi_theap_t _mi_theap_empty = {
   MI_PAGE_QUEUES_EMPTY,
   MI_MEMID_STATIC,
   { 0, false, false, { { NULL, NULL, NULL, 0 } } },
+  MI_ATOMIC_VAR_INIT(NULL), MI_ATOMIC_VAR_INIT(NULL),
   MI_STATS_NULL,          // stats
   #if MI_QSBR
   NULL, NULL,            // qsbr_delayed, qsbr_delayed_last

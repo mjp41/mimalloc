@@ -380,6 +380,106 @@ static void mi_page_thread_collect_to_local(mi_page_t* page, mi_block_t* head)
   if (mi_page_all_free(page)) { _mi_page_qsbr_clear(page); }
 }
 
+static mi_block_t* mi_remote_heap_pop(mi_theap_t* theap) {
+  mi_block_t* first = mi_atomic_load_ptr_acquire(mi_block_t, &theap->remote_first);
+  if (first == NULL) return NULL;
+  mi_block_t* next = mi_atomic_load_ptr_acquire(mi_block_t, mi_remote_heap_link(first));
+  mi_atomic_store_ptr_relaxed(mi_block_t, &theap->remote_first, next);
+  if (next == NULL) {
+    mi_block_t* expected = first;
+    if (!mi_atomic_cas_ptr_strong_acq_rel(mi_block_t, &theap->remote_last, &expected, NULL)) {
+      mi_atomic_store_ptr_relaxed(mi_block_t, &theap->remote_first, first);
+      return NULL;  // A producer has reserved the successor but not linked it.
+    }
+  }
+  return first;
+}
+
+static void mi_remote_page_collect(mi_theap_t* theap, mi_page_t* page, mi_block_t* head, bool wait) {
+  const uintptr_t closed = mi_atomic_and_acq_rel(&page->remote_tail, (uintptr_t)1);
+  mi_block_t* const last = mi_tf_block(closed);
+  const size_t used = mi_page_used(page);
+  if mi_unlikely(last == NULL || used == 0) {
+    _mi_error_message(EFAULT, "unexpected empty remote free queue in page %p\n", page);
+    return;
+  }
+  mi_block_t* tail = head;
+  mi_block_t* prev = NULL;
+  size_t count = 1;
+  while (tail != last) {
+    if mi_unlikely(count >= used) {
+      _mi_error_message(EFAULT, "corrupted remote free queue in page %p\n", page);
+      return;
+    }
+    mi_track_mem_defined(tail, sizeof(*tail));
+    const mi_encoded_t x = mi_atomic_load_acquire(&tail->next);
+    bool valid;
+    mi_block_t* next = mi_block_decode(page, tail, x, &valid);
+    if mi_unlikely(!valid || (next != NULL && !mi_block_next_is_valid(page, next, mi_page_capacity_size(page)))) {
+      _mi_error_block_next_is_corrupted(page, tail, x);
+      return;
+    }
+    if mi_unlikely(next == NULL) {
+      if (wait || !(closed & 1)) { _mi_prim_thread_yield(); continue; }
+      // Reattach the incomplete suffix, without overwriting its first link.
+      mi_block_t* before = mi_tf_block(mi_atomic_exchange_acq_rel(&page->remote_tail, closed));
+      if (before == NULL) { mi_remote_heap_push(theap, tail); }
+      else {
+        const mi_page_codec_t codec = mi_page_codec(page);
+        mi_remote_page_link(&codec, before, tail);
+      }
+      if (prev == NULL) return;
+      tail = prev;
+      count--;
+      break;
+    }
+    mi_track_mem_noaccess(tail, sizeof(*tail));
+    prev = tail;
+    tail = next;
+    count++;
+  }
+  mi_assert_internal(count <= mi_page_used(page));
+  mi_block_set_next(page, tail, page->local_free);
+  page->local_free = head;
+  page->xused.used_alloc -= count;
+  if (mi_page_all_free(page)) { _mi_page_qsbr_clear(page); }
+}
+
+static void mi_remote_drain(mi_theap_t* theap, bool wait, bool revive) {
+  mi_block_t* const stop = mi_atomic_load_ptr_acquire(mi_block_t, &theap->remote_last);
+  if (stop == NULL) return;
+  for (;;) {
+    mi_block_t* first = mi_remote_heap_pop(theap);
+    if (first == NULL) {
+      if (wait) { _mi_prim_thread_yield(); continue; }
+      break;
+    }
+    const bool at_stop = (first == stop);
+    mi_page_t* page = mi_remote_block_page(first);
+    mi_remote_page_collect(theap, page, first, wait);
+    if (revive) {
+      if (mi_page_all_free(page)) { _mi_page_retire(page); }
+      else if (mi_page_is_in_full(page) && !mi_page_is_mostly_used(page)) { _mi_page_unfull(page); }
+    }
+    if (at_stop) break;
+  }
+}
+
+void _mi_theap_remote_collect(mi_theap_t* theap) {
+  mi_remote_drain(theap, false, true);
+}
+
+void _mi_page_remote_disable(mi_page_t* page) {
+  // After clearing the enable bit, new producers use xthread_free. The
+  // outstanding representative pins the old theap until its batch is drained.
+  if (mi_tf_block(mi_atomic_and_acq_rel(&page->remote_tail, ~(uintptr_t)1)) != NULL) {
+    while (mi_tf_block(mi_atomic_load_acquire(&page->remote_tail)) != NULL) {
+      mi_remote_drain(page->theap, true, false);
+      if (mi_tf_block(mi_atomic_load_relaxed(&page->remote_tail)) != NULL) { _mi_prim_thread_yield(); }
+    }
+  }
+}
+
 // Collect the thread free list while preserving ownership.
 // Returns `true` if a non-empty thread free list was collected.
 static bool mi_page_thread_free_collect(mi_page_t* page)
@@ -454,7 +554,11 @@ bool _mi_page_free_collect(mi_page_t* page, bool force) {
   mi_assert_internal(page!=NULL);
 
   // collect the thread free list
-  const bool collected_xfree = mi_page_thread_free_collect(page);
+  const uint16_t used = mi_page_used(page);
+  if (mi_tf_block(mi_atomic_load_relaxed(&page->remote_tail)) != NULL) {
+    mi_remote_drain(page->theap, force, false);
+  }
+  const bool collected_xfree = mi_page_thread_free_collect(page) || used != mi_page_used(page);
 
   // and the local free list
   if (page->local_free != NULL) {
@@ -557,6 +661,7 @@ bool _mi_theap_page_reclaim(mi_theap_t* theap, mi_page_t* page)
 
   mi_page_queue_t* pq = mi_theap_page_queue_of(theap, page);
   mi_page_queue_push_at_end(theap, pq, page);
+  if (!theap->is_detached) { mi_atomic_store_release(&page->remote_tail, 1); }
   if (!mi_page_all_free(page)) { _mi_page_qsbr_clear(page); }
   mi_assert_expensive(_mi_page_is_valid(page));
   return (mi_page_all_free(page) && _mi_page_free(page, pq));
@@ -565,6 +670,7 @@ bool _mi_theap_page_reclaim(mi_theap_t* theap, mi_page_t* page)
 // Abandon a page. If `owner_done` is set, the owning theap abandons all its pages (e.g. as its thread terminates)
 // and `mi_thread_id_of` will return 0 for blocks in this page (until another thread reclaims it).
 void _mi_page_abandon(mi_page_t* page, mi_page_queue_t* pq, bool owner_done) {
+  _mi_page_remote_disable(page);
   _mi_page_free_collect(page, false); // ensure used count is up to date
   pq = mi_page_queue_of(page); // a preceding release attempt may have unfulled the page
   if (mi_page_all_free(page) && _mi_page_free(page, pq)) return;
@@ -618,6 +724,7 @@ mi_page_t* _mi_page_fresh_alloc(mi_theap_t* theap, mi_page_queue_t* pq, size_t b
   }
   else {
     mi_page_queue_push(theap, pq, page);
+    if (!theap->is_detached) { mi_atomic_store_release(&page->remote_tail, 1); }
   }
   mi_assert_expensive(_mi_page_is_valid(page));
   return page;

@@ -27,6 +27,8 @@ void          _mi_page_abandon(mi_page_t* page, mi_page_queue_t* pq, bool owner_
 void          _mi_deferred_free(mi_theap_t* theap, bool force);
 void          _mi_page_check_free_lists(const mi_page_t* page);   // check an empty page before it is freed (at `MI_SECURE>=1`)
 bool          _mi_page_free_collect(mi_page_t* page, bool force);  // returns `true` if cross-thread free'd blocks were collected
+void          _mi_theap_remote_collect(mi_theap_t* theap);
+void          _mi_page_remote_disable(mi_page_t* page);
 mi_block_t*   _mi_page_free_collect_partly(mi_page_t* page, mi_block_t* head);
 mi_decl_nodiscard bool _mi_page_init(mi_theap_t* theap, mi_page_t* page);
 void          _mi_page_update_stats(mi_page_t* page);
@@ -460,6 +462,7 @@ static inline mi_theap_t* mi_page_theap_peek(mi_page_t* page) {
 
 static inline void mi_page_set_theap(mi_page_t* page, mi_theap_t* theap) {
   // mi_assert_internal(!mi_page_is_in_full(page));  // can happen when destroying pages on theap_destroy
+  if (theap == NULL) { _mi_page_remote_disable(page); }
   mi_page_theap_store(page, theap);
   const mi_thread_id_t tid = (theap == NULL ? MI_THREAD_ID_ABANDONED : theap->tld->thread_id);
   mi_assert_internal((tid & MI_PAGE_FLAG_MASK) == 0);
@@ -953,6 +956,33 @@ static inline void mi_block_set_next_ex(const mi_page_codec_t* codec, mi_block_t
 static inline void mi_block_set_next(const mi_page_t* page, mi_block_t* block, const mi_block_t* next) {
   const mi_page_codec_t codec = mi_page_codec(page);
   mi_block_set_next_ex(&codec, block, next);
+}
+
+static inline mi_page_t* mi_remote_block_page(mi_block_t* block) {
+  mi_page_t* page = mi_ptr_page(block);
+  if mi_unlikely(page == NULL) { _mi_fatal_error("invalid remote free representative %p\n", block); }
+  return page;
+}
+
+static inline _Atomic(mi_block_t*)* mi_remote_heap_link(mi_block_t* block) {
+  #if MI_REMOTE_META_LINK
+  // Only one representative per page can be on the heap FIFO. Its link is
+  // detached before the consumer allows the next representative to publish.
+  return &mi_remote_block_page(block)->remote_next;
+  #else
+  return (_Atomic(mi_block_t*)*)(block + 1);
+  #endif
+}
+
+static inline void mi_remote_heap_push(mi_theap_t* theap, mi_block_t* head) {
+  mi_atomic_store_ptr_relaxed(mi_block_t, mi_remote_heap_link(head), NULL);
+  mi_block_t* prev = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &theap->remote_last, head);
+  if (prev != NULL) { mi_atomic_store_ptr_release(mi_block_t, mi_remote_heap_link(prev), head); }
+  else { mi_atomic_store_ptr_release(mi_block_t, &theap->remote_first, head); }
+}
+
+static inline void mi_remote_page_link(const mi_page_codec_t* codec, mi_block_t* prev, mi_block_t* head) {
+  mi_atomic_store_release(&prev->next, mi_block_encode(codec, prev, head));
 }
 
 

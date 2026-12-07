@@ -144,6 +144,7 @@ static void mi_theap_collect_ex(mi_theap_t* theap, mi_collect_t collect)
     _mi_fork_child_try_collect();  // in a forked child, abandon the theaps of dead threads
   }
   _mi_theap_free_batch_collect(theap);
+  _mi_theap_remote_collect(theap);
 
   // python/cpython#112532: we may be called from a thread that is not the owner of the theap
   // const bool is_main_thread = (_mi_is_main_thread() && theap->thread_id == _mi_thread_id());
@@ -797,6 +798,7 @@ static void mi_visit_free_map_build(mi_visit_free_map_t* vf) {
 static bool mi_visit_free_map_update(mi_visit_free_map_t* vf) {
   mi_page_t* const page = vf->page;
   if (!mi_page_ref_is_live(vf->ref) || mi_page_heap(page) != vf->heap || mi_page_block_size(page) != vf->bsize) return false;
+  if (mi_tf_block(mi_atomic_load_acquire(&page->remote_tail)) != NULL) { _mi_page_free_collect(page, true); }
   if (page->free == vf->free && page->local_free == vf->local_free && mi_page_thread_free(page) == vf->thread_free &&
       mi_page_used(page) == vf->used) {
     return true;

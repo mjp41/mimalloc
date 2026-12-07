@@ -33,8 +33,10 @@ terms of the MIT license. A copy of the license can be found in the file
   #error "define the minimal block size for this platform"
   #endif
   #define MI_MIN_BLOCK_WSIZE  2   // as on CHERI, or with memory tagging (16-byte units)
-#else
+#elif MI_REMOTE_META_LINK
   #define MI_MIN_BLOCK_WSIZE  1
+#else
+  #define MI_MIN_BLOCK_WSIZE  2   // page and theap FIFO links
 #endif
 
 
@@ -58,7 +60,7 @@ static size_t mi_bin(size_t size) {
   }
   #else
   if mi_likely(wsize <= 8) {
-    return (wsize == 0 ? 1 : wsize);
+    return (wsize < MI_MIN_BLOCK_WSIZE ? MI_MIN_BLOCK_WSIZE : wsize);
   }
   #endif
   else if mi_unlikely(wsize > MI_LARGE_MAX_OBJ_WSIZE) {
