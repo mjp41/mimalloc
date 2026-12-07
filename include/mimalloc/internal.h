@@ -267,6 +267,7 @@ size_t      _mi_page_queue_append(mi_heap_t* heap, mi_page_queue_t* pq, mi_page_
 void        _mi_deferred_free(mi_heap_t* heap, bool force);
 
 void        _mi_page_free_collect(mi_page_t* page,bool force);
+bool        _mi_page_remote_collect(mi_page_t* page, mi_block_t* first, mi_heap_t* retry_heap);
 void        _mi_page_reclaim(mi_heap_t* heap, mi_page_t* page);   // callback from segments
 
 size_t      _mi_page_stats_bin(const mi_page_t* page); // for stats
@@ -299,7 +300,7 @@ void*       _mi_heap_malloc_zero(mi_heap_t* heap, size_t size, bool zero) mi_att
 void*       _mi_heap_malloc_zero_ex(mi_heap_t* heap, size_t size, bool zero, size_t huge_alignment, mi_page_t** ppage) mi_attr_noexcept;     // called from `_mi_heap_malloc_aligned`
 void*       _mi_heap_realloc_zero(mi_heap_t* heap, void* p, size_t oldsize, size_t newsize, bool zero, size_t* pblock_size_pre, size_t* pblock_size_post) mi_attr_noexcept;
 mi_block_t* _mi_page_ptr_unalign(const mi_page_t* page, const void* p);
-bool        _mi_free_delayed_block(mi_block_t* block);
+bool        _mi_free_delayed_block(mi_heap_t* heap, mi_block_t* block);
 void        _mi_free_generic(mi_segment_t* segment, mi_page_t* page, bool is_local, void* p) mi_attr_noexcept;  // for runtime integration
 void        _mi_padding_shrink(const mi_page_t* page, const mi_block_t* block, const size_t min_size);
 size_t      _mi_page_usable_size(const mi_page_t* page, const void* p) mi_attr_noexcept;
@@ -848,6 +849,115 @@ static inline void mi_block_set_nextx(const void* null, mi_block_t* block, const
   block->next = (mi_encoded_t)next;
   #endif
   mi_track_mem_noaccess(block,sizeof(mi_block_t));
+}
+
+// The second word is accessible to queue producers until the consumer removes
+// the block. The ordinary (first-word) page free list has independent links.
+static inline _Atomic(uintptr_t)* mi_heap_queue_link(mi_block_t* block) {
+  return (_Atomic(uintptr_t)*)((uintptr_t*)block + 1);
+}
+
+static inline void mi_page_remote_link(mi_page_t* page, mi_block_t* block, mi_block_t* next) {
+  #ifdef MI_ENCODE_FREELIST
+  uintptr_t link = mi_ptr_encode(page,next,page->keys);
+  #else
+  MI_UNUSED(page);
+  uintptr_t link = (uintptr_t)next;
+  #endif
+  #if defined(MI_EXPERIMENTAL_RELAXED_PAGE_LINK) && MI_EXPERIMENTAL_RELAXED_PAGE_LINK
+  // Benchmark only: the collector's acquire fence does not synchronize with this store.
+  mi_atomic_store_relaxed((_Atomic(uintptr_t)*)block, link);
+  #else
+  mi_atomic_store_release((_Atomic(uintptr_t)*)block, link);
+  #endif
+}
+
+static inline mi_block_t* mi_page_remote_reserve(mi_page_t* page, mi_block_t* block) {
+  mi_track_mem_undefined(block, sizeof(uintptr_t));
+  uintptr_t empty = 0;
+  #ifdef MI_ENCODE_FREELIST
+  empty = mi_ptr_encode(page,NULL,page->keys);
+  #endif
+  // The tail exchange publishes the initialized link.
+  mi_atomic_store_relaxed((_Atomic(uintptr_t)*)block, empty);
+  return mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_last, block);
+}
+
+static inline mi_block_t* mi_page_remote_decode(const mi_page_t* page, uintptr_t link) {
+  #ifdef MI_ENCODE_FREELIST
+  return (mi_block_t*)mi_ptr_decode(page,link,page->keys);
+  #else
+  MI_UNUSED(page);
+  return (mi_block_t*)link;
+  #endif
+}
+
+static inline mi_block_t* mi_page_remote_next(const mi_page_t* page, mi_block_t* block) {
+  return mi_page_remote_decode(page, mi_atomic_load_acquire((_Atomic(uintptr_t)*)block));
+}
+
+static inline void mi_heap_queue_set_next(mi_heap_t* heap, mi_block_t* block, mi_block_t* next) {
+  #ifdef MI_ENCODE_FREELIST
+  uintptr_t link = mi_ptr_encode(heap,next,heap->keys);
+  #else
+  MI_UNUSED(heap);
+  uintptr_t link = (uintptr_t)next;
+  #endif
+  mi_atomic_store_release(mi_heap_queue_link(block), link);
+}
+
+static inline mi_block_t* mi_heap_queue_next(mi_heap_t* heap, mi_block_t* block) {
+  uintptr_t link = mi_atomic_load_acquire(mi_heap_queue_link(block));
+  #ifdef MI_ENCODE_FREELIST
+  return (mi_block_t*)mi_ptr_decode(heap,link,heap->keys);
+  #else
+  MI_UNUSED(heap);
+  return (mi_block_t*)link;
+  #endif
+}
+
+static inline mi_block_t* mi_heap_delayed_reserve(mi_heap_t* heap, mi_block_t* block) {
+  mi_track_mem_undefined(mi_heap_queue_link(block), sizeof(uintptr_t));
+  uintptr_t empty = 0;
+  #ifdef MI_ENCODE_FREELIST
+  empty = mi_ptr_encode(heap,NULL,heap->keys);
+  #endif
+  mi_atomic_store_relaxed(mi_heap_queue_link(block), empty);
+  return mi_atomic_exchange_ptr_acq_rel(mi_block_t, &heap->thread_delayed_last, block);
+}
+
+static inline void mi_heap_delayed_publish(mi_heap_t* heap, mi_block_t* prev, mi_block_t* block) {
+  if (prev != NULL) mi_heap_queue_set_next(heap, prev, block);
+  else mi_atomic_store_ptr_release(mi_block_t, &heap->thread_delayed_free, block);
+}
+
+static inline void mi_heap_delayed_push(mi_heap_t* heap, mi_block_t* block) {
+  mi_block_t* prev = mi_heap_delayed_reserve(heap, block);
+  mi_heap_delayed_publish(heap, prev, block);
+}
+
+static inline void mi_page_remote_reattach(mi_heap_t* heap, mi_page_t* page, mi_block_t* first, mi_block_t* last) {
+  // Neither endpoint needs initializing: a producer may already be filling first's link.
+  mi_block_t* prev = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_last, last);
+  if (prev != NULL) mi_page_remote_link(page, prev, first);
+  else mi_heap_delayed_push(heap, first);
+}
+
+static inline mi_block_t* mi_heap_delayed_try_pop(mi_heap_t* heap) {
+  mi_block_t* first = mi_atomic_load_ptr_acquire(mi_block_t, &heap->thread_delayed_free);
+  if (first == NULL) return NULL;
+  mi_block_t* next = mi_heap_queue_next(heap, first);
+  mi_atomic_store_ptr_relaxed(mi_block_t, &heap->thread_delayed_free, next);
+  if (next == NULL) {
+    // Reset the head before allowing a new first producer to write it.
+    mi_block_t* expected = first;
+    if (!mi_atomic_cas_ptr_strong_acq_rel(mi_block_t, &heap->thread_delayed_last, &expected, NULL)) {
+      mi_atomic_store_ptr_relaxed(mi_block_t, &heap->thread_delayed_free, first);
+      return NULL;  // the next producer still owns first's link
+    }
+  }
+  mi_track_mem_noaccess(mi_heap_queue_link(first), sizeof(uintptr_t));
+  return first;
 }
 
 static inline mi_block_t* mi_block_next(const mi_page_t* page, const mi_block_t* block) {

@@ -58,18 +58,20 @@ static inline bool mi_page_queue_is_special(const mi_page_queue_t* pq) {
 // We use `wsize` for the size in "machine word sizes",
 // i.e. byte size == `wsize*sizeof(void*)`.
 static inline size_t mi_bin(size_t size) {
-  size_t wsize = _mi_wsize_from_size(size);  
+  size_t wsize = _mi_wsize_from_size(size);
+  // Leave two link words before any padding metadata, even in the smallest bin.
+  if (wsize < 2 + MI_PADDING_WSIZE) wsize = 2 + MI_PADDING_WSIZE;
 #if defined(MI_ALIGN4W)
   if mi_likely(wsize <= 4) {
-    return (wsize <= 1 ? 1 : (wsize+1)&~1); // round to double word sizes
+    return (wsize+1)&~1; // round to double word sizes
   }
 #elif defined(MI_ALIGN2W)
   if mi_likely(wsize <= 8) {
-    return (wsize <= 1 ? 1 : (wsize+1)&~1); // round to double word sizes
+    return (wsize+1)&~1; // round to double word sizes
   }
 #else
   if mi_likely(wsize <= 8) {
-    return (wsize == 0 ? 1 : wsize);
+    return wsize;
   }
 #endif
   else if mi_unlikely(wsize > MI_LARGE_OBJ_WSIZE_MAX) {
@@ -189,7 +191,7 @@ static inline void mi_heap_queue_first_update(mi_heap_t* heap, const mi_page_que
 
   // find start slot
   size_t start;
-  if (idx<=1) {
+  if (pq == &heap->pages[mi_bin(0)]) {
     start = 0;
   }
   else {

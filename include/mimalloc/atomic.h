@@ -106,6 +106,8 @@ static inline intptr_t mi_atomic_subi(_Atomic(intptr_t)*p, intptr_t sub);
 
 #if defined(__cplusplus) || !defined(_MSC_VER)
 
+#define mi_atomic_fence_acquire() mi_atomic(thread_fence)(mi_memory_order(acquire))
+
 // In C++/C11 atomics we have polymorphic atomics so can use the typed `ptr` variants (where `tp` is the type of atomic value)
 // We use these macros so we can provide a typed wrapper in MSVC in C compilation mode as well
 #define mi_atomic_load_ptr_acquire(tp,p)                mi_atomic_load_acquire(p)
@@ -190,6 +192,14 @@ static inline void mi_msc_compiler_barrier(mi_memory_order mo) {
   if (mo != mi_memory_order_relaxed) {
     #pragma warning(suppress:4996)  // deprecated
     _ReadWriteBarrier();
+  }
+
+  static inline void mi_atomic_fence_acquire(void) {
+    #if defined(_M_IX86) || defined(_M_X64)
+    mi_msc_compiler_barrier(mi_memory_order_acquire);
+    #else
+    MemoryBarrier();
+    #endif
   }
 }
 

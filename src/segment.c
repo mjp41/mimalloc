@@ -1274,7 +1274,7 @@ static mi_page_t* mi_segment_huge_page_alloc(size_t size, size_t page_alignment,
     mi_assert_internal(_mi_is_aligned(aligned_p, page_alignment));
     mi_assert_internal(aligned_p >= start);
     mi_assert_internal(psize - (aligned_p - start) >= size);
-    uint8_t* decommit_start = start + sizeof(mi_block_t); // for the free list
+    uint8_t* decommit_start = start + 2*sizeof(uintptr_t); // preserve both remote free links
     if (aligned_p > decommit_start) { //  any room for alignment ?
       size_t decommit_size = (size_t)(aligned_p - decommit_start);
       _mi_os_reset(decommit_start, decommit_size, false);  // do not decommit as it may be in a region
@@ -1322,9 +1322,9 @@ void _mi_segment_huge_page_reset(mi_segment_t* segment, mi_page_t* page, mi_bloc
   mi_assert_internal(page->free == NULL);
   if (segment->allow_purge && page->is_committed) {
     size_t usize = mi_usable_size(block);
-    if (usize > sizeof(mi_block_t)) {
-      usize = usize - sizeof(mi_block_t);
-      uint8_t* p = (uint8_t*)block + sizeof(mi_block_t);
+    if (usize > 2*sizeof(uintptr_t)) {
+      usize = usize - 2*sizeof(uintptr_t);
+      uint8_t* p = (uint8_t*)block + 2*sizeof(uintptr_t);
       _mi_os_reset(p, usize, mi_option_is_enabled(mi_option_purge_decommits));
     }
   }

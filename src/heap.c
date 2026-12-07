@@ -273,6 +273,7 @@ static void mi_heap_reset_pages(mi_heap_t* heap) {
   memset(&heap->pages_free_direct, 0, sizeof(heap->pages_free_direct));
   _mi_memcpy_aligned(&heap->pages, &_mi_heap_empty.pages, sizeof(heap->pages));
   heap->thread_delayed_free = NULL;
+  heap->thread_delayed_last = NULL;
   heap->page_count = 0;
 }
 
@@ -330,9 +331,6 @@ static bool _mi_heap_page_destroy(mi_heap_t* heap, mi_page_queue_t* pq, mi_page_
   MI_UNUSED(heap);
   MI_UNUSED(pq);
 
-  // ensure no more thread_delayed_free will be added
-  _mi_page_use_delayed_free(page, MI_NEVER_DELAYED_FREE, false);
-
   // stats
   const size_t bsize = mi_page_block_size(page);
   if (bsize > MI_LARGE_OBJ_SIZE_MAX) {
@@ -364,6 +362,9 @@ static bool _mi_heap_page_destroy(mi_heap_t* heap, mi_page_queue_t* pq, mi_page_
 }
 
 void _mi_heap_destroy_pages(mi_heap_t* heap) {
+  // A producer on any page may still link through a block on another page.
+  mi_heap_visit_pages(heap, &mi_heap_page_never_delayed_free, true, NULL, NULL);
+  _mi_heap_delayed_free_all(heap);
   mi_heap_visit_pages(heap, &_mi_heap_page_destroy, true, NULL, NULL);
   mi_heap_reset_pages(heap);
 }
@@ -713,6 +714,8 @@ static bool mi_heap_visit_areas_page(mi_heap_t* heap, mi_page_queue_t* pq, mi_pa
 // Visit all heap pages as areas
 static bool mi_heap_visit_areas(const mi_heap_t* heap, mi_heap_area_visit_fun* visitor, void* arg) {
   if (visitor == NULL) return false;
+  if (heap == NULL) return true;
+  _mi_heap_delayed_free_all((mi_heap_t*)heap); // account for queued batches before visiting live blocks
   return mi_heap_visit_pages((mi_heap_t*)heap, &mi_heap_visit_areas_page, true, (void*)(visitor), arg); // note: function pointer to void* :-{
 }
 

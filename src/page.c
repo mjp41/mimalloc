@@ -102,10 +102,8 @@ static bool mi_page_is_valid_init(mi_page_t* page) {
   #endif
 
   #if !MI_TRACK_ENABLED && !MI_TSAN
-  mi_block_t* tfree = mi_page_thread_free(page);
-  mi_assert_internal(mi_page_list_is_valid(page, tfree));
-  //size_t tfree_count = mi_page_list_count(page, tfree);
-  //mi_assert_internal(tfree_count <= page->thread_freed + 1);
+  mi_block_t* last = mi_atomic_load_ptr_relaxed(mi_block_t, &((mi_page_t*)page)->remote_last);
+  mi_assert_internal(last == NULL || _mi_ptr_page(last) == page);
   #endif
 
   size_t free_count = mi_page_list_count(page, page->free) + mi_page_list_count(page, page->local_free);
@@ -158,7 +156,6 @@ bool _mi_page_try_use_delayed_free(mi_page_t* page, mi_delayed_t delay, bool ove
       if (yield_count >= 4) return false;  // give up after 4 tries
       yield_count++;
       mi_atomic_yield(); // delay until outstanding MI_DELAYED_FREEING are done.
-      // tfree = mi_tf_set_delayed(tfree, MI_NO_DELAYED_FREE); // will cause CAS to busy fail
     }
     else if (delay == old_delay) {
       break; // avoid atomic operation if already equal
@@ -176,42 +173,51 @@ bool _mi_page_try_use_delayed_free(mi_page_t* page, mi_delayed_t delay, bool ove
   Page collect the `local_free` and `thread_free` lists
 ----------------------------------------------------------- */
 
-// Collect the local `thread_free` list using an atomic exchange.
-// Note: The exchange must be done atomically as this is used right after
-// moving to the full list in `mi_page_collect_ex` and we need to
-// ensure that there was no race where the page became unfull just before the move.
-static void _mi_page_thread_free_collect(mi_page_t* page)
-{
-  mi_block_t* head;
-  mi_thread_free_t tfreex;
-  mi_thread_free_t tfree = mi_atomic_load_relaxed(&page->xthread_free);
-  do {
-    head = mi_tf_block(tfree);
-    tfreex = mi_tf_set_block(tfree,NULL);
-  } while (!mi_atomic_cas_weak_acq_rel(&page->xthread_free, &tfree, tfreex));
-
-  // return if the list is empty
-  if (head == NULL) return;
-
-  // find the tail -- also to get a proper count (without data races)
-  size_t max_count = page->capacity; // cannot collect more than capacity
+// Returns true if any blocks were collected. Direct abandoned-page collection
+// has no heap queue to retry on and still waits for outstanding publications.
+bool _mi_page_remote_collect(mi_page_t* page, mi_block_t* head, mi_heap_t* retry_heap) {
+  mi_block_t* last = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_last, NULL);
+  if mi_unlikely(last == NULL || page->used == 0) {
+    _mi_error_message(EFAULT, "corrupted remote free queue\n");
+    return false;
+  }
   size_t count = 1;
   mi_block_t* tail = head;
-  mi_block_t* next;
-  while ((next = mi_block_next(page,tail)) != NULL && count <= max_count) {
+  mi_block_t* prev = NULL;
+  while (tail != last) {
+    size_t ticks = 0;
+    mi_block_t* next;
+    do {
+      #if MI_TRACK_ENABLED || MI_TSAN
+      // Keep the handoff visible to tracking tools before marking this link inaccessible.
+      next = mi_page_remote_next(page, tail);
+      #else
+      next = mi_page_remote_decode(page, mi_atomic_load_relaxed((_Atomic(uintptr_t)*)tail));
+      #endif
+      if (next != NULL || retry_heap != NULL) break;
+      mi_atomic_yield_sleep(&ticks,10); // successor reserved before close but not yet linked
+    } while (true);
+    if mi_unlikely(next == NULL) {
+      mi_page_remote_reattach(retry_heap, page, tail, last);
+      if (prev == NULL) return false;  // the entire batch was reattached
+      tail = prev;
+      count--;
+      break;
+    }
+    if mi_unlikely(count >= page->used || !mi_is_in_same_page(tail, next)) {
+      _mi_error_message(EFAULT, "corrupted remote free queue\n");
+      return false;
+    }
+    mi_track_mem_noaccess(tail, sizeof(uintptr_t));
     count++;
+    prev = tail;
     tail = next;
   }
-  // if `count > max_count` there was a memory corruption (possibly infinite list due to double multi-threaded free)
-  if mi_unlikely(count > max_count) {
-    _mi_error_message(EFAULT, "corrupted thread-free list (possibly due to a cross-thread double free)\n");
-    return; // the thread-free items cannot be freed
-  }
-  // if `count > page->used` there was another kind memory corruption (either in the page meta-data or in the linked list)
-  else if mi_unlikely(count > page->used) {
-    _mi_error_message(EFAULT, "corrupted meta-data in thread-free list\n");
-    return; // the thread-free items cannot be freed
-  }
+
+  #if !MI_TRACK_ENABLED && !MI_TSAN
+  // Acquire all release-published links read during the walk before reusing the blocks.
+  mi_atomic_fence_acquire();
+  #endif
 
   // and append the current local free list
   mi_block_set_next(page,tail, page->local_free);
@@ -221,14 +227,20 @@ static void _mi_page_thread_free_collect(mi_page_t* page)
   mi_assert_internal(count <= UINT16_MAX);
   mi_assert_internal(page->used >= (uint16_t)count);
   page->used = page->used - (uint16_t)count;
+  return true;
 }
 
 void _mi_page_free_collect(mi_page_t* page, bool force) {
   mi_assert_internal(page!=NULL);
 
-  // collect the thread free list
-  if (force || mi_page_thread_free(page) != NULL) {  // quick test to avoid an atomic operation
-    _mi_page_thread_free_collect(page);
+  // An abandoned batch has its representative here rather than on a heap.
+  mi_thread_free_t tfree = mi_atomic_load_relaxed(&page->xthread_free);
+  while (mi_tf_block(tfree) != NULL) {
+    mi_block_t* head = mi_tf_block(tfree);
+    if (mi_atomic_cas_weak_acq_rel(&page->xthread_free, &tfree, mi_tf_set_block(tfree,NULL))) {
+      _mi_page_remote_collect(page, head, NULL);
+      break;
+    }
   }
 
   // and the local free list
@@ -332,28 +344,18 @@ void _mi_heap_delayed_free_all(mi_heap_t* heap) {
 
 // returns true if all delayed frees were processed
 bool _mi_heap_delayed_free_partial(mi_heap_t* heap) {
-  // take over the list (note: no atomic exchange since it is often NULL)
-  mi_block_t* block = mi_atomic_load_ptr_relaxed(mi_block_t, &heap->thread_delayed_free);
-  while (block != NULL && !mi_atomic_cas_ptr_weak_acq_rel(mi_block_t, &heap->thread_delayed_free, &block, NULL)) { /* nothing */ };
-  bool all_freed = true;
-
-  // and free them all
-  while(block != NULL) {
-    mi_block_t* next = mi_block_nextx(heap,block, heap->keys);
-    // use internal free instead of regular one to keep stats etc correct
-    if (!_mi_free_delayed_block(block)) {
-      // we might already start delayed freeing while another thread has not yet
-      // reset the delayed_freeing flag; in that case delay it further by reinserting the current block
-      // into the delayed free list
-      all_freed = false;
-      mi_block_t* dfree = mi_atomic_load_ptr_relaxed(mi_block_t, &heap->thread_delayed_free);
-      do {
-        mi_block_set_nextx(heap, block, dfree, heap->keys);
-      } while (!mi_atomic_cas_ptr_weak_release(mi_block_t,&heap->thread_delayed_free, &dfree, block));
+  // Bound maintenance to the entries already reserved at the start.
+  mi_block_t* last = mi_atomic_load_ptr_acquire(mi_block_t, &heap->thread_delayed_last);
+  while (last != NULL) {
+    mi_block_t* block = mi_heap_delayed_try_pop(heap);
+    if (block == NULL) return false;
+    const bool done = (block == last);
+    if (!_mi_free_delayed_block(heap, block)) {
+      mi_heap_delayed_push(heap, block);
     }
-    block = next;
+    if (done) break;
   }
-  return all_freed;
+  return mi_atomic_load_ptr_acquire(mi_block_t, &heap->thread_delayed_last) == NULL;
 }
 
 /* -----------------------------------------------------------
@@ -382,7 +384,6 @@ static void mi_page_to_full(mi_page_t* page, mi_page_queue_t* pq) {
 
   if (mi_page_is_in_full(page)) return;
   mi_page_queue_enqueue_from(&mi_page_heap(page)->pages[MI_BIN_FULL], pq, page);
-  _mi_page_free_collect(page,false);  // try to collect right away in case another thread freed just before MI_USE_DELAYED_FREE was set
 }
 
 
@@ -408,7 +409,7 @@ void _mi_page_abandon(mi_page_t* page, mi_page_queue_t* pq) {
 
 #if (MI_DEBUG>1) && !MI_TRACK_ENABLED
   // check there are no references left..
-  for (mi_block_t* block = (mi_block_t*)pheap->thread_delayed_free; block != NULL; block = mi_block_nextx(pheap, block, pheap->keys)) {
+  for (mi_block_t* block = mi_atomic_load_ptr_acquire(mi_block_t, &pheap->thread_delayed_free); block != NULL; block = mi_heap_queue_next(pheap, block)) {
     mi_assert_internal(_mi_ptr_page(block) != page);
   }
 #endif
@@ -726,6 +727,7 @@ static void mi_page_init(mi_heap_t* heap, mi_page_t* page, size_t block_size, mi
   mi_assert_internal(page->free == NULL);
   mi_assert_internal(page->used == 0);
   mi_assert_internal(page->xthread_free == 0);
+  mi_assert_internal(page->remote_last == NULL);
   mi_assert_internal(page->next == NULL);
   mi_assert_internal(page->prev == NULL);
   mi_assert_internal(page->retire_expire == 0);

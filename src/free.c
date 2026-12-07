@@ -203,7 +203,7 @@ void mi_free_small(void* p) mi_attr_noexcept {
 
 
 // return true if successful
-bool _mi_free_delayed_block(mi_block_t* block) {
+bool _mi_free_delayed_block(mi_heap_t* heap, mi_block_t* block) {
   // get segment and page
   mi_assert_internal(block!=NULL);
   const mi_segment_t* const segment = _mi_ptr_segment(block);
@@ -211,20 +211,15 @@ bool _mi_free_delayed_block(mi_block_t* block) {
   mi_assert_internal(_mi_thread_id() == segment->thread_id);
   mi_page_t* const page = _mi_segment_page_of(segment, block);
 
-  // Clear the no-delayed flag so delayed freeing is used again for this page.
-  // This must be done before collecting the free lists on this page -- otherwise
-  // some blocks may end up in the page `thread_free` list with no blocks in the
-  // heap `thread_delayed_free` list which may cause the page to be never freed!
-  // (it would only be freed if we happen to scan it in `mi_page_queue_find_free_ex`)
+  // The publisher must have finished accessing the page before it can retire.
   if (!_mi_page_try_use_delayed_free(page, MI_USE_DELAYED_FREE, false /* dont overwrite never delayed */)) {
     return false;
   }
 
-  // collect all other non-local frees (move from `thread_free` to `free`) to ensure up-to-date `used` count
-  _mi_page_free_collect(page, false);
-
-  // and free the block (possibly freeing the page as well since `used` is updated)
-  mi_free_block_local(page, block, false /* is guarded */, false /* stats have already been adjusted */, true /* check for a full page */);
+  if (_mi_page_remote_collect(page, block, heap)) {
+    if (page->used == 0) _mi_page_retire(page);
+    else if (mi_page_is_in_full(page)) _mi_page_unfull(page);
+  }
   return true;
 }
 
@@ -232,49 +227,29 @@ bool _mi_free_delayed_block(mi_block_t* block) {
 // Multi-threaded Free (`_mt`)
 // ------------------------------------------------------
 
-// Push a block that is owned by another thread on its page-local thread free
-// list or it's heap delayed free list. Such blocks are later collected by
-// the owning thread in `_mi_free_delayed_block`.
+// Only the first block publishes a representative. Other producers never
+// access the heap and can append even during a heap transfer.
 static void mi_decl_noinline mi_free_block_delayed_mt( mi_page_t* page, mi_block_t* block )
 {
-  // Try to put the block on either the page-local thread free list,
-  // or the heap delayed free list (if this is the first non-local free in that page)
-  mi_thread_free_t tfreex;
-  bool use_delayed;
-  mi_thread_free_t tfree = mi_atomic_load_relaxed(&page->xthread_free);
-  do {
-    use_delayed = (mi_tf_delayed(tfree) == MI_USE_DELAYED_FREE);
-    if mi_unlikely(use_delayed) {
-      // unlikely: this only happens on the first concurrent free in a page that is in the full list
-      tfreex = mi_tf_set_delayed(tfree,MI_DELAYED_FREEING);
+  mi_block_t* prev = mi_page_remote_reserve(page, block);
+  if (prev != NULL) {
+    mi_page_remote_link(page, prev, block);
+    return;
+  }
+  mi_thread_free_t state = mi_atomic_load_acquire(&page->xthread_free);
+  for (;;) {
+    mi_assert_internal(mi_tf_block(state) == NULL);
+    if (mi_tf_delayed(state) == MI_NEVER_DELAYED_FREE) {
+      // Reclaim can race this publication. Retry against the new heap if it won.
+      if (mi_atomic_cas_weak_release(&page->xthread_free, &state, mi_tf_set_block(state,block))) return;
     }
-    else {
-      // usual: directly add to page thread_free list
-      mi_block_set_next(page, block, mi_tf_block(tfree));
-      tfreex = mi_tf_set_block(tfree,block);
+    else if (mi_atomic_cas_weak_acq_rel(&page->xthread_free, &state, (mi_thread_free_t)MI_DELAYED_FREEING)) {
+      mi_heap_t* heap = (mi_heap_t*)mi_atomic_load_acquire(&page->xheap);
+      mi_assert_internal(heap != NULL);
+      mi_heap_delayed_push(heap, block);
+      mi_atomic_store_release(&page->xthread_free, (mi_thread_free_t)MI_USE_DELAYED_FREE);
+      return;
     }
-  } while (!mi_atomic_cas_weak_release(&page->xthread_free, &tfree, tfreex));
-
-  // If this was the first non-local free, we need to push it on the heap delayed free list instead
-  if mi_unlikely(use_delayed) {
-    // racy read on `heap`, but ok because MI_DELAYED_FREEING is set (see `mi_heap_delete` and `mi_heap_collect_abandon`)
-    mi_heap_t* const heap = (mi_heap_t*)(mi_atomic_load_acquire(&page->xheap)); //mi_page_heap(page);
-    mi_assert_internal(heap != NULL);
-    if (heap != NULL) {
-      // add to the delayed free list of this heap. (do this atomically as the lock only protects heap memory validity)
-      mi_block_t* dfree = mi_atomic_load_ptr_relaxed(mi_block_t, &heap->thread_delayed_free);
-      do {
-        mi_block_set_nextx(heap,block,dfree, heap->keys);
-      } while (!mi_atomic_cas_ptr_weak_release(mi_block_t,&heap->thread_delayed_free, &dfree, block));
-    }
-
-    // and reset the MI_DELAYED_FREEING flag
-    tfree = mi_atomic_load_relaxed(&page->xthread_free);
-    do {
-      tfreex = tfree;
-      mi_assert_internal(mi_tf_delayed(tfree) == MI_DELAYED_FREEING);
-      tfreex = mi_tf_set_delayed(tfree,MI_NO_DELAYED_FREE);
-    } while (!mi_atomic_cas_weak_release(&page->xthread_free, &tfree, tfreex));
   }
 }
 
@@ -309,7 +284,7 @@ static void mi_decl_noinline mi_free_block_mt(mi_page_t* page, mi_segment_t* seg
   mi_track_free_size(block, mi_page_usable_size_of(page,block,was_guarded));
 
   // for small size, ensure we can fit the delayed thread pointers without triggering overflow detection
-  _mi_padding_shrink(page, block, sizeof(mi_block_t));
+  _mi_padding_shrink(page, block, 2*sizeof(uintptr_t));
 
   if (segment->page_kind == MI_PAGE_HUGE) {
     #if MI_HUGE_PAGE_ABANDON
@@ -433,10 +408,22 @@ static bool mi_list_contains(const mi_page_t* page, const mi_block_t* list, cons
 static mi_decl_noinline bool mi_check_is_double_freex(const mi_page_t* page, const mi_block_t* block) {
   // The decoded value is in the same page (or NULL).
   // Walk the free lists to verify positively if it is already freed
-  if (mi_list_contains(page, page->free, block, "free") ||
-      mi_list_contains(page, page->local_free, block, "local free") ||
-      mi_list_contains(page, mi_page_thread_free(page), block, "thread free"))
-  {
+  bool found = mi_list_contains(page, page->free, block, "free") ||
+               mi_list_contains(page, page->local_free, block, "local free");
+  if (!found && mi_atomic_load_ptr_relaxed(mi_block_t, &((mi_page_t*)page)->remote_last) != NULL) {
+    mi_heap_t* heap = mi_page_heap(page);
+    mi_block_t* first = mi_page_thread_free(page);
+    if (first == NULL && heap != NULL) {
+      first = mi_atomic_load_ptr_acquire(mi_block_t, &heap->thread_delayed_free);
+      while (first != NULL && !mi_is_in_same_page(first, block)) first = mi_heap_queue_next(heap, first);
+    }
+    for (size_t n = 0; first != NULL && n < page->capacity; n++) {
+      if (first == block) { found = true; break; }
+      first = mi_page_remote_next(page, first);
+      if (first != NULL && !mi_is_in_same_page(first, block)) break;
+    }
+  }
+  if (found) {
     _mi_error_message(EAGAIN, "double free detected of block %p with size %zu\n", block, mi_page_block_size(page));
     return true;
   }
