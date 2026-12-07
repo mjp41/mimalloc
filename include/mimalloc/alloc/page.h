@@ -567,13 +567,9 @@ static inline mi_subproc_t* mi_page_subproc(const mi_page_t* page) {
 // Thread free list and ownership
 //-----------------------------------------------------------
 
-static inline mi_block_t* mi_remote_local_end(const mi_page_t* page) {
-  return (mi_block_t*)&page->remote_head;  // identity only; never accessed as a block
-}
-
 static inline bool mi_page_remote_pending(const mi_page_t* page) {
   mi_block_t* tail = mi_atomic_load_ptr_relaxed(mi_block_t, &page->remote_tail);
-  return tail != NULL && tail != mi_remote_local_end(page);
+  return tail != NULL && tail != &page->remote_heap_stub && tail != &page->remote_local_stub;
 }
 
 // are there any available blocks?

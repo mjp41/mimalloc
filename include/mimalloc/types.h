@@ -252,7 +252,9 @@ typedef struct mi_decl_align(64) mi_page_s {
   // next cache line (so concurrent frees by other threads do not interfere with the owner's fields above)
   mi_decl_align(64)
   _Atomic(uintptr_t)        remote_head;       // 0: unowned, 1: owned, otherwise: owned with a published head
-  _Atomic(mi_block_t*)      remote_tail;       // empty: NULL routes to the theap, &remote_head routes locally
+  _Atomic(mi_block_t*)      remote_tail;       // empty: points to the stub for the active route
+  mi_block_t                remote_heap_stub;
+  mi_block_t                remote_local_stub;
   bool                      remote_local;      // owner-only: where to collect the next representative
   #if MI_REMOTE_META_LINK
   _Atomic(mi_block_t*)      remote_next;       // keep cross-page links outside untrusted/poisoned blocks

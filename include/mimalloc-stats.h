@@ -94,6 +94,12 @@ typedef struct mi_stat_counter_s {
 
 
 // Size bins for chunks
+#define MI_STAT_REMOTE_LINK_FIELDS() \
+  MI_STAT_COUNTER(remote_defer_links_read) \
+  MI_STAT_COUNTER(remote_defer_links_missing) \
+  MI_STAT_COUNTER(remote_wait_links_read) \
+  MI_STAT_COUNTER(remote_wait_links_missing)
+
 typedef enum mi_chunkbin_e {
   MI_CBIN_SMALL,    // slice_count == 1
   MI_CBIN_OTHER,    // slice_count: any other from the other bins, and 1 <= slice_count <= MI_BCHUNK_BITS
@@ -120,7 +126,7 @@ typedef struct mi_stats_s
 
   // future extension
   mi_stat_count_t   _stat_reserved[4];
-  mi_stat_counter_t _stat_counter_reserved[4];
+  MI_STAT_REMOTE_LINK_FIELDS()  // uses the four reserved counter slots
 
   // size segregated statistics
   mi_stat_count_t   malloc_bins[MI_BIN_SINGLETON+1];  // allocation per size bin

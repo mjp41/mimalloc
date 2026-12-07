@@ -350,12 +350,18 @@ static void mi_remote_page_collect(mi_theap_t* theap, mi_page_t* page, mi_block_
   mi_block_t* tail = head;
   mi_block_t* prev = NULL;
   size_t count = 1;
+  #if MI_STATS >= 2
+  size_t reads = 0, misses = 0, last_miss = 0;
+  #endif
   while (tail != last) {
     if mi_unlikely(count >= used) {
       _mi_error_message(EFAULT, "corrupted remote free queue in page %p\n", page);
       return;
     }
     mi_track_mem_defined(tail, sizeof(*tail));
+    #if MI_STATS >= 2
+    reads = count;  // one first read per nonterminal position in this walk
+    #endif
     const mi_encoded_t x = mi_atomic_load_acquire(&tail->next);
     bool valid;
     mi_block_t* next = mi_block_decode(page, tail, x, &valid);
@@ -364,15 +370,15 @@ static void mi_remote_page_collect(mi_theap_t* theap, mi_page_t* page, mi_block_
       return;
     }
     if mi_unlikely(next == NULL) {
+      #if MI_STATS >= 2
+      if (last_miss != count) { last_miss = count; misses++; }
+      #endif
       if (wait) { _mi_prim_thread_yield(); continue; }
       // Reattach the incomplete suffix, without overwriting its first link.
       mi_block_t* before = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, last);
-      if (before == NULL) { mi_remote_heap_push(theap, tail); }
-      else {
-        const mi_page_codec_t codec = mi_page_codec(page);
-        mi_remote_page_link(&codec, before, tail);
-      }
-      if (prev == NULL) return;
+      const mi_page_codec_t codec = mi_page_codec(page);
+      mi_remote_page_link(&codec, before, tail);
+      if (before == &page->remote_heap_stub) { mi_remote_heap_push(theap, tail); }
       tail = prev;
       count--;
       break;
@@ -382,6 +388,19 @@ static void mi_remote_page_collect(mi_theap_t* theap, mi_page_t* page, mi_block_
     tail = next;
     count++;
   }
+  #if MI_STATS >= 2
+  if (reads > 0) {
+    if (wait) {
+      mi_theapx_stat_counter_increase(page->heap, theap, remote_wait_links_read, reads);
+      if (misses != 0) { mi_theapx_stat_counter_increase(page->heap, theap, remote_wait_links_missing, misses); }
+    }
+    else {
+      mi_theap_stat_counter_increase(theap, remote_defer_links_read, reads);
+      mi_theap_stat_counter_increase(theap, remote_defer_links_missing, misses);
+    }
+  }
+  #endif
+  if (tail == NULL) return;  // deferred the entire batch
   mi_assert_internal(count <= mi_page_used(page));
   mi_block_set_next(page, tail, page->local_free);
   page->local_free = head;
@@ -400,7 +419,7 @@ static void mi_remote_drain(mi_theap_t* theap, bool wait, bool revive) {
     }
     const bool at_stop = (first == stop);
     mi_page_t* page = mi_remote_block_page(first);
-    mi_block_t* last = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, NULL);
+    mi_block_t* last = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, &page->remote_heap_stub);
     mi_remote_page_collect(theap, page, first, last, wait);
     if (revive) {
       if (mi_page_all_free(page)) { _mi_page_retire(page); }
@@ -418,15 +437,15 @@ void _mi_page_remote_disable(mi_page_t* page) {
   if (page->remote_local) return;
   mi_assert_internal(mi_atomic_load_relaxed(&page->remote_head) == 1);
   page->remote_local = true;
-  mi_block_t* last = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, mi_remote_local_end(page));
-  if (last == NULL) return;
+  mi_block_t* last = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, &page->remote_local_stub);
+  if (last == &page->remote_heap_stub) return;
   // Only reservations before the switch owe the old theap a notification.
   // Do not close this page's tail again: it already belongs to the local FIFO.
   for (;;) {
     mi_block_t* first = mi_remote_heap_pop(page->theap);
     if (first == NULL) { _mi_prim_thread_yield(); continue; }
     mi_page_t* p = mi_remote_block_page(first);
-    mi_block_t* end = (p == page ? last : mi_atomic_exchange_ptr_acq_rel(mi_block_t, &p->remote_tail, NULL));
+    mi_block_t* end = (p == page ? last : mi_atomic_exchange_ptr_acq_rel(mi_block_t, &p->remote_tail, &p->remote_heap_stub));
     mi_remote_page_collect(page->theap, p, first, end, true);
     if (p == page) return;
   }
@@ -444,8 +463,8 @@ static void mi_page_remote_enable(mi_page_t* page, mi_theap_t* theap) {
   if (theap->is_detached) return;
   mi_assert_internal(page->remote_local);
   page->remote_local = false;
-  mi_block_t* last = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, NULL);
-  if (last != mi_remote_local_end(page)) {
+  mi_block_t* last = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, &page->remote_heap_stub);
+  if (last != &page->remote_local_stub) {
     mi_remote_page_collect(NULL, page, mi_remote_local_take_head(page), last, true);
   }
 }
@@ -518,7 +537,7 @@ bool _mi_page_free_collect(mi_page_t* page, bool force) {
       // If it isn't published yet, a non-forced collect can still unown:
       // the delayed publisher will either claim the page or notify its new owner.
       mi_block_t* first = mi_remote_local_take_head(page);
-      mi_block_t* last = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, mi_remote_local_end(page));
+      mi_block_t* last = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, &page->remote_local_stub);
       mi_remote_page_collect(NULL, page, first, last, true);
     }
   }

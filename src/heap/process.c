@@ -46,6 +46,7 @@ static const mi_page_t mi_page_empty = {
   false,                  // is_zero
   MI_ATOMIC_VAR_INIT(0),  // remote_head
   MI_ATOMIC_VAR_INIT(NULL),  // remote_tail
+  { MI_ATOMIC_VAR_INIT(0) }, { MI_ATOMIC_VAR_INIT(0) },  // writable FIFO stubs
   false,                  // remote_local
   #if MI_REMOTE_META_LINK
   MI_ATOMIC_VAR_INIT(NULL),
@@ -114,7 +115,7 @@ static const mi_page_t mi_page_empty = {
 #define MI_STATS_FIELDS_NULL  \
   MI_STAT_FIELDS()                    /* regular stat fields */ \
   { MI_INIT4(MI_STAT_COUNT_NULL) },   /* stat reserved */ \
-  { { 0 }, { 0 }, { 0 }, { 0 } },     /* stat counter reserved */ \
+  MI_STAT_REMOTE_LINK_FIELDS() \
   { MI_INIT74(MI_STAT_COUNT_NULL) },  /* malloc_bins */ \
   { MI_INIT74(MI_STAT_COUNT_NULL) },  /* page bins   */ \
   { MI_INIT5(MI_STAT_COUNT_NULL) }    /* chunk bins  */

@@ -133,6 +133,7 @@ static void mi_stat_counter_add_mt(mi_stat_counter_t* stat, mi_stat_counter_t* s
 // add all stats of `src` into `stats` (and zero them in `src` if `take` is set)
 #define MI_STATS_ADD_ALL() \
   MI_STAT_FIELDS() \
+  MI_STAT_REMOTE_LINK_FIELDS() \
   for (size_t i = 0; i <= MI_BIN_SINGLETON; i++) { \
     if (MI_STATS) { MI_STAT_COUNT(malloc_bins[i]) } \
     MI_STAT_COUNT(page_bins[i]) \
@@ -413,6 +414,12 @@ void _mi_stats_print(const char* name, size_t id, const mi_stats_t* stats, mi_ou
     mi_print_stat_counter(&stats->pages_reabandon_full, "reabandon", out, arg);
     mi_print_stat_counter(&stats->pages_unabandon_busy_wait, "unabdn retry", out, arg);
     mi_print_stat_counter(&stats->pages_unown_cas_retry, "unown retry", out, arg);
+    #if MI_STATS >= 2
+    mi_print_stat_counter(&stats->remote_defer_links_read, "defer links", out, arg);
+    mi_print_stat_counter(&stats->remote_defer_links_missing, "defer misses", out, arg);
+    mi_print_stat_counter(&stats->remote_wait_links_read, "wait links", out, arg);
+    mi_print_stat_counter(&stats->remote_wait_links_missing, "wait misses", out, arg);
+    #endif
     mi_print_stat_counter(&stats->pages_extended, "extended", out, arg);
     mi_print_stat_counter(&stats->pages_retire, "retire", out, arg);
     mi_print_stat_counter(&stats->pages_stat_updates, "stat updates", out, arg);
@@ -817,6 +824,7 @@ static char* mi_stats_get_json_from(const mi_stats_t* stats, size_t output_size,
   #define MI_STAT_COUNTER(stat)  mi_json_buf_print_counter_value(&hbuf, #stat, &stats->stat);
 
   MI_STAT_FIELDS()
+  MI_STAT_REMOTE_LINK_FIELDS()
 
   #undef MI_STAT_COUNT
   #undef MI_STAT_COUNTER

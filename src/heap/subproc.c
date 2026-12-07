@@ -506,7 +506,7 @@ void _mi_fork_child_zone(void) {
     for (size_t bin = 0; bin <= MI_BIN_FULL; bin++) {
       for (mi_page_t* page = theap->pages[bin].first; page != NULL; page = page->next) {
         mi_atomic_store_relaxed(&page->remote_head, 1);
-        mi_atomic_store_ptr_relaxed(mi_block_t, &page->remote_tail, (page->remote_local ? mi_remote_local_end(page) : NULL));
+        mi_atomic_store_ptr_relaxed(mi_block_t, &page->remote_tail, (page->remote_local ? &page->remote_local_stub : &page->remote_heap_stub));
       }
     }
   }

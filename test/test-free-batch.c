@@ -470,6 +470,10 @@ static bool test_remote_fifo_gap(void) {
   // Stop a producer after it reserves c, before it links b to c.
   if (mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, c) != b) return false;
   mi_free_block_mt_publish(second, other, other, false);
+  #if MI_STATS >= 2
+  const int64_t reads = theap->stats.remote_defer_links_read.total;
+  const int64_t misses = theap->stats.remote_defer_links_missing.total;
+  #endif
   mi_remote_drain(theap, false, false);
   if (mi_page_used(page) != used - 1 || page->local_free != a || second->local_free != other ||
       mi_atomic_load_ptr_acquire(mi_block_t, &theap->remote_first) != b) return false;
@@ -478,6 +482,11 @@ static bool test_remote_fifo_gap(void) {
   if (mi_page_used(page) != used - 1) return false;
   mi_remote_page_link(&codec, b, c);
   mi_remote_drain(theap, false, false);
+  #if MI_STATS >= 2
+  // a->b ready, b->c missing twice (separate walks), then b->c ready.
+  if (theap->stats.remote_defer_links_read.total - reads != 4 ||
+      theap->stats.remote_defer_links_missing.total - misses != 2) return false;
+  #endif
   const bool ok = (mi_page_used(page) == used - 3 && page->local_free == b &&
                    mi_block_next(page, b) == c && mi_block_next(page, c) == a &&
                    mi_atomic_load_ptr_acquire(mi_block_t, &theap->remote_last) == NULL);
@@ -511,7 +520,8 @@ static bool test_remote_abandon_handoff(void) {
   const mi_page_codec_t codec = mi_page_codec(page);
   mi_track_mem_undefined(b[2], sizeof(*b[2]));
   mi_atomic_store_relaxed(&b[2]->next, mi_block_encode(&codec, b[2], NULL));
-  if (mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, b[2]) != mi_remote_local_end(page)) return false;
+  if (mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, b[2]) != &page->remote_local_stub) return false;
+  mi_remote_page_link(&codec, &page->remote_local_stub, b[2]);
   mi_free_block_mt_publish(page, b[3], b[3], false);
   if (_mi_page_free_collect(page, false)) return false;
   if (!mi_page_try_unown(page)) return false;

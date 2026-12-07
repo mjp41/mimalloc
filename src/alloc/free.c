@@ -136,15 +136,18 @@ static inline void mi_free_block_mt_publish(mi_page_t* page, mi_block_t* head, m
   const mi_page_codec_t codec = mi_page_codec(page);
   mi_track_mem_undefined(tail, sizeof(*tail));
   mi_atomic_store_relaxed(&tail->next, mi_block_encode(&codec, tail, NULL));
+  const mi_addr_t heap_stub = mi_addr(&page->remote_heap_stub);
+  const mi_addr_t local_stub = mi_addr(&page->remote_local_stub);
   mi_block_t* prev = mi_atomic_exchange_ptr_acq_rel(mi_block_t, &page->remote_tail, tail);
-  if (prev == NULL) {
+  const mi_addr_t slot = mi_addr(prev);
+  // Every predecessor is writable. After linking a real block, neither the
+  // page nor that block is pinned; dispatch using the saved addresses only.
+  mi_remote_page_link(&codec, prev, head);
+  if (slot == heap_stub) {
     mi_remote_heap_push(mi_page_theap_peek(page), head);
   }
-  else if (prev == mi_remote_local_end(page)) {
+  else if (slot == local_stub) {
     mi_remote_local_publish(page, head, allow_reclaim);
-  }
-  else {
-    mi_remote_page_link(&codec, prev, head);
   }
 }
 
